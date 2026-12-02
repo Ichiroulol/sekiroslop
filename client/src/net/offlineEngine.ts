@@ -183,6 +183,8 @@ export class OfflineArenaEngine {
   private vz = 0;
   private grounded = true;
   private jumpGraceUntil = 0;
+  private flightOriginX = 0;
+  private flightOriginZ = 0;
   private lastMoveAt = 0;
   private moveX = 0;
   private moveZ = 0;
@@ -945,6 +947,8 @@ export class OfflineArenaEngine {
     this.jumpHeld = false;
     this.grounded = true;
     this.jumpGraceUntil = 0;
+    this.flightOriginX = spawn.x;
+    this.flightOriginZ = spawn.z;
     this.isFlying = false;
     this.flightFuelMs = FLIGHT.MAX_FUEL_MS;
     this.flightUsedThisJump = false;
@@ -968,7 +972,7 @@ export class OfflineArenaEngine {
     if (this.gateOpen && now >= this.gateOpenUntil) this.gateOpen = false;
 
     this.stepPlayer(now, dtSec);
-    this.stepPlayerAttack(now);
+    this.stepPlayerAttack(now, dtSec);
     this.stepProjectiles(now, dtSec);
     this.stepEnemies(now, dtSec);
 
@@ -979,16 +983,24 @@ export class OfflineArenaEngine {
 
     this.stepModes(now);
 
-    // Player posture decay
-    if (this.alive && !this.isBlocking && now - this.lastPostureHitAt > COMBAT.POSTURE_DECAY_DELAY_MS) {
-      const rate = now < this.tonicUntil ? COMBAT.POSTURE_DECAY_PER_SEC * 2 : COMBAT.POSTURE_DECAY_PER_SEC;
-      this.posture = Math.max(0, this.posture - rate * dtSec);
+    // Player posture decay (matches CombatEngine.ts: faster while blocking & Posture Tonic, slower at low HP)
+    if (this.alive && this.posture > 0 && now >= this.staggeredUntil) {
+      const tonicMult = now < this.tonicUntil ? 2.0 : 1.0;
+      const delay = tonicMult > 1 ? COMBAT.POSTURE_DECAY_DELAY_MS * 0.45 : COMBAT.POSTURE_DECAY_DELAY_MS;
+      if (now - this.lastPostureHitAt >= delay) {
+        const hpRatio = Math.max(0.25, this.hp / Math.max(1, this.maxHp));
+        const blockMult = this.isBlocking ? COMBAT.POSTURE_BLOCK_DECAY_MULT : 1.0;
+        const decay = COMBAT.POSTURE_DECAY_PER_SEC * hpRatio * blockMult * tonicMult * dtSec;
+        this.posture = Math.max(0, this.posture - decay);
+      }
     }
 
-    // Enemy posture decay
+    // Enemy posture decay (matches CombatEngine.ts)
     this.enemies.forEach((e) => {
-      if (e.alive && !e.isBlocking && now >= e.staggeredUntil && now - e.lastPostureHitAt > COMBAT.POSTURE_DECAY_DELAY_MS) {
-        e.posture = Math.max(0, e.posture - COMBAT.POSTURE_DECAY_PER_SEC * 0.85 * dtSec);
+      if (e.alive && e.posture > 0 && now >= e.staggeredUntil && now - e.lastPostureHitAt >= COMBAT.POSTURE_DECAY_DELAY_MS) {
+        const hpRatio = Math.max(0.25, e.hp / Math.max(1, e.maxHp));
+        const blockMult = e.isBlocking ? COMBAT.POSTURE_BLOCK_DECAY_MULT : 1.0;
+        e.posture = Math.max(0, e.posture - COMBAT.POSTURE_DECAY_PER_SEC * hpRatio * blockMult * dtSec);
       }
     });
 
@@ -1016,13 +1028,15 @@ export class OfflineArenaEngine {
       return;
     }
 
-    if (now - this.lastMoveAt > 150) {
+    if (now - this.lastMoveAt > 120) {
       this.moveX = 0;
       this.moveZ = 0;
       this.jumpHeld = false;
     }
 
-    const canMove = now >= this.staggeredUntil && now >= this.hurtUntil;
+    const locked = now < this.staggeredUntil;
+    const dodging = now < this.dodgeUntil;
+    const canMove = !locked;
     const jumpPressed = this.jumpPressed;
     this.jumpPressed = false;
 
@@ -1032,6 +1046,8 @@ export class OfflineArenaEngine {
         this.vy = COMBAT.PLAYER_JUMP_VELOCITY * swift;
         this.grounded = false;
         this.jumpGraceUntil = now + 180;
+        this.flightOriginX = this.x;
+        this.flightOriginZ = this.z;
         this.flightUsedThisJump = false;
       } else if (this.flightFuelMs > 40) {
         this.jumpGraceUntil = now;
@@ -1071,41 +1087,103 @@ export class OfflineArenaEngine {
       this.flightFuelMs = Math.min(FLIGHT.MAX_FUEL_MS, this.flightFuelMs + FLIGHT.RECHARGE_PER_SEC * dtSec);
     }
 
-    if (now < this.dodgeUntil) {
-      this.vx = this.dodgeDirX * COMBAT.PLAYER_DODGE_SPEED;
-      this.vz = this.dodgeDirZ * COMBAT.PLAYER_DODGE_SPEED;
+    // Exact dodge step parity with ColosseumRoom.ts:2491-2508
+    if (dodging) {
+      const swiftMult = now < this.swiftFeetUntil ? COMBAT.SWIFT_FEET_SPEED_MULT : 1.0;
+      const tickMs = dtSec * 1000;
+      const stepMs = this.dodgeRemainingMs > 0 ? Math.min(tickMs, this.dodgeRemainingMs) : tickMs;
+      if (this.dodgeRemainingMs > 0) {
+        this.dodgeRemainingMs = Math.max(0, this.dodgeRemainingMs - stepMs);
+      }
+      const stepDist = COMBAT.PLAYER_DODGE_SPEED * 0.72 * swiftMult * (stepMs / 1000);
       const clamped = clampToArena(
-        this.x + this.vx * dtSec,
-        this.z + this.vz * dtSec,
+        this.x + this.dodgeDirX * stepDist,
+        this.z + this.dodgeDirZ * stepDist,
         ARENA.ENTITY_RADIUS,
         false,
         this.arenaMap
       );
       this.x = clamped.x;
       this.z = clamped.z;
-      this.dodgeRemainingMs = Math.max(0, this.dodgeUntil - now);
-      this.moveAnim = "dodge";
-    } else if (canMove) {
-      const swiftMult = now < this.swiftFeetUntil ? COMBAT.SWIFT_FEET_SPEED_MULT : 1;
-      const baseSpeed = this.isBlocking ? COMBAT.PLAYER_BLOCK_SPEED : COMBAT.PLAYER_MOVE_SPEED;
-      const horizontalMode = this.grounded ? 1 : FLIGHT.FLY_SPEED_MULT;
-      const speed = baseSpeed * swiftMult * horizontalMode * (this.activeAttack ? 0.45 : 1);
-      this.vx = this.moveX * speed;
-      this.vz = this.moveZ * speed;
-      const clamped = clampToArena(
-        this.x + this.vx * dtSec,
-        this.z + this.vz * dtSec,
-        ARENA.ENTITY_RADIUS,
-        false,
-        this.arenaMap
-      );
-      this.x = clamped.x;
-      this.z = clamped.z;
-      const moving = Math.hypot(this.moveX, this.moveZ) > 0.05;
-      this.moveAnim = !this.grounded ? (this.isFlying ? "fly" : "jump") : moving ? "run" : "idle";
-    } else {
       this.vx = 0;
       this.vz = 0;
+      this.moveAnim = "dodge";
+    } else {
+      // Exact horizontal acceleration, air steer, coast drag, wall slide & flight burst clamp (ColosseumRoom.ts:918-1004)
+      const inputMagnitude = Math.hypot(this.moveX, this.moveZ);
+      const inputX = inputMagnitude > 1 ? this.moveX / inputMagnitude : this.moveX;
+      const inputZ = inputMagnitude > 1 ? this.moveZ / inputMagnitude : this.moveZ;
+      const hasInput = inputMagnitude > 0.05 && canMove;
+      const swift = now < this.swiftFeetUntil ? COMBAT.SWIFT_FEET_SPEED_MULT : 1;
+      const baseSpeed = this.isBlocking
+        ? COMBAT.PLAYER_BLOCK_SPEED
+        : this.activeAttack
+          ? COMBAT.PLAYER_MOVE_SPEED * 0.35
+          : COMBAT.PLAYER_MOVE_SPEED;
+      const horizontalMode = this.grounded ? 1 : FLIGHT.FLY_SPEED_MULT;
+      let targetSpeed = hasInput ? baseSpeed * swift * horizontalMode : 0;
+
+      if (this.flightUsedThisJump && !this.grounded) {
+        const distance = Math.hypot(this.x - this.flightOriginX, this.z - this.flightOriginZ);
+        const remaining = Math.max(0, FLIGHT.MAX_BURST_DISTANCE - distance);
+        const maxFlightSpeed = FLIGHT.MAX_BURST_DISTANCE / (FLIGHT.MAX_FUEL_MS / 1000);
+        targetSpeed = Math.min(targetSpeed, maxFlightSpeed, remaining * 18);
+      }
+
+      const response = this.grounded
+        ? hasInput
+          ? 30
+          : 22
+        : hasInput
+          ? this.isFlying
+            ? FLIGHT.FLY_ACCEL_XZ
+            : FLIGHT.AIR_STEER_ACCEL
+          : FLIGHT.AIR_COAST_DRAG;
+      const blend = 1 - Math.exp(-response * dtSec);
+      this.vx += (inputX * targetSpeed - this.vx) * blend;
+      this.vz += (inputZ * targetSpeed - this.vz) * blend;
+
+      const desiredX = this.x + this.vx * dtSec;
+      const desiredZ = this.z + this.vz * dtSec;
+      const clamped = clampToArena(desiredX, desiredZ, ARENA.ENTITY_RADIUS, false, this.arenaMap);
+      const pushX = clamped.x - desiredX;
+      const pushZ = clamped.z - desiredZ;
+      const pushLen = Math.hypot(pushX, pushZ);
+      if (pushLen > 0.0005) {
+        const nx = pushX / pushLen;
+        const nz = pushZ / pushLen;
+        const intoWall = this.vx * nx + this.vz * nz;
+        if (intoWall < 0) {
+          this.vx -= intoWall * nx;
+          this.vz -= intoWall * nz;
+        }
+      }
+      this.x = clamped.x;
+      this.z = clamped.z;
+
+      if (this.flightUsedThisJump && !this.grounded) {
+        const dx = this.x - this.flightOriginX;
+        const dz = this.z - this.flightOriginZ;
+        const distance = Math.hypot(dx, dz);
+        if (distance > FLIGHT.MAX_BURST_DISTANCE) {
+          const scale = FLIGHT.MAX_BURST_DISTANCE / distance;
+          this.x = this.flightOriginX + dx * scale;
+          this.z = this.flightOriginZ + dz * scale;
+          const nx = dx / distance;
+          const nz = dz / distance;
+          const intoLimit = this.vx * nx + this.vz * nz;
+          if (intoLimit > 0) {
+            this.vx -= intoLimit * nx;
+            this.vz -= intoLimit * nz;
+          }
+        }
+      }
+
+      const isMoving = inputMagnitude > 0.05 || Math.hypot(this.vx, this.vz) > 0.6;
+      if (this.isFlying && this.y > 0.25) this.moveAnim = "fly";
+      else if (!this.grounded || this.y > 0.12) this.moveAnim = "jump";
+      else if (isMoving) this.moveAnim = "run";
+      else this.moveAnim = "idle";
     }
 
     // Pickup collection
@@ -1130,7 +1208,7 @@ export class OfflineArenaEngine {
     });
   }
 
-  private stepPlayerAttack(now: number): void {
+  private stepPlayerAttack(now: number, dtSec: number): void {
     if (!this.activeAttack) return;
     const spec = ATTACK_SPECS[this.activeAttack.kind];
     const elapsed = now - this.activeAttack.startedAt;
@@ -1144,17 +1222,31 @@ export class OfflineArenaEngine {
     if (elapsed < spec.windupMs || elapsed > spec.windupMs + spec.activeMs) return;
 
     const fwd = forwardFromYaw(this.yaw);
+    if (spec.lungeSpeed) {
+      const clamped = clampToArena(
+        this.x + fwd.x * spec.lungeSpeed * dtSec,
+        this.z + fwd.z * spec.lungeSpeed * dtSec,
+        ARENA.ENTITY_RADIUS,
+        false,
+        this.arenaMap
+      );
+      this.x = clamped.x;
+      this.z = clamped.z;
+    }
     const dmgMult = now < this.furyUntil ? COMBAT.FURY_DAMAGE_MULT : 1;
     const isHeavy = this.activeAttack.kind !== "light1" && this.activeAttack.kind !== "light2";
     this.enemies.forEach((e) => {
       if (!e.alive || this.activeAttack?.hitIds.has(e.id)) return;
       if (this.team && e.team === this.team) return;
+      if (Math.abs(this.y - e.y) > 1.85) return;
       const dx = e.x - this.x;
       const dz = e.z - this.z;
       const dist = Math.hypot(dx, dz);
-      if (dist > spec.range + 0.5) return;
-      const dot = dist > 0.01 ? (dx / dist) * fwd.x + (dz / dist) * fwd.z : 1;
-      if (dot < spec.arcDot) return;
+      if (dist > spec.range) return;
+      if (spec.arcDot > -0.99 && dist > 0.45) {
+        const dot = (dx / dist) * fwd.x + (dz / dist) * fwd.z;
+        if (dot < spec.arcDot) return;
+      }
       this.activeAttack!.hitIds.add(e.id);
       this.damageEnemy(
         e,
@@ -1432,9 +1524,34 @@ export class OfflineArenaEngine {
   }
 
   private applyHitToPlayer(dmg: number, postureDmg: number, heavy: boolean, attacker: OfflineEnemy, now: number): void {
-    if (!this.alive || now < this.dodgeInvulnUntil) return;
+    if (!this.alive) return;
+    if (Math.abs(this.y - attacker.y) > 1.85) return;
 
+    if (now < this.dodgeInvulnUntil) {
+      this.cb.onCombatEvent({
+        kind: "evade",
+        x: this.x,
+        y: this.y + 1.1,
+        z: this.z,
+        attackerId: attacker.id,
+        attackerName: attacker.name,
+        targetId: OFFLINE_SESSION_ID,
+        targetName: this.name,
+      });
+      return;
+    }
+
+    let facingAttacker = false;
     if (this.isBlocking && now >= this.staggeredUntil) {
+      const dx = attacker.x - this.x;
+      const dz = attacker.z - this.z;
+      const dist = Math.hypot(dx, dz);
+      const fwd = forwardFromYaw(this.yaw);
+      const dot = dist > 0.001 ? (dx / dist) * fwd.x + (dz / dist) * fwd.z : 1;
+      facingAttacker = dot >= COMBAT.BLOCK_FACING_DOT;
+    }
+
+    if (facingAttacker) {
       const isDeflect = now - this.blockStartedAt <= COMBAT.DEFLECT_WINDOW_MS;
       if (isDeflect) {
         this.counterReadyUntil = now + COMBAT.COUNTER_WINDOW_MS;
@@ -1616,9 +1733,9 @@ export class OfflineArenaEngine {
       z: this.z,
       yaw: this.yaw,
       moveAnim: this.moveAnim,
-      hp: this.hp,
+      hp: Math.round(this.hp),
       maxHp: this.maxHp,
-      posture: this.posture,
+      posture: Math.round(this.posture),
       maxPosture: this.maxPosture,
       action: !this.alive
         ? "dead"
@@ -1630,15 +1747,17 @@ export class OfflineArenaEngine {
               ? "staggered"
               : now < this.dodgeUntil
                 ? "dodge"
-                : this.isBlocking
-                  ? "block"
-                  : this.isFlying && this.y > 0.25
-                    ? "fly"
-                    : this.y > 0.15
-                      ? "jump"
-                      : Math.hypot(this.moveX, this.moveZ) > 0.05
-                        ? "move"
-                        : "idle",
+                : now < this.hurtUntil
+                  ? "hurt"
+                  : this.isBlocking
+                    ? "block"
+                    : this.isFlying && this.y > 0.25
+                      ? "fly"
+                      : this.y > 0.15
+                        ? "jump"
+                        : Math.hypot(this.moveX, this.moveZ) > 0.05 || Math.hypot(this.vx, this.vz) > 0.6
+                          ? "move"
+                          : "idle",
       isBlocking: this.isBlocking,
       alive: this.alive,
       respawnTimer: this.alive ? 0 : Math.max(0, Math.ceil((COMBAT.RESPAWN_DELAY_MS - (now - this.deadAt)) / 1000)),
