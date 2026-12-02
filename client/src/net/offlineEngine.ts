@@ -180,6 +180,7 @@ export class OfflineArenaEngine {
   private vy = 0;
   private vz = 0;
   private grounded = true;
+  private jumpGraceUntil = 0;
   private moveX = 0;
   private moveZ = 0;
   private jumpPressed = false;
@@ -268,10 +269,17 @@ export class OfflineArenaEngine {
     const scale = mag > 1 ? 1 / mag : 1;
     this.moveX = msg.moveX * scale;
     this.moveZ = msg.moveZ * scale;
-    this.jumpPressed = Boolean(msg.jumpPressed);
+    if (msg.jumpPressed) this.jumpPressed = true;
     this.jumpHeld = Boolean(msg.jumpHeld);
     this.lastMoveSeq = msg.sequence;
     this.yaw = msg.yaw;
+    if (Date.now() < this.staggeredUntil) {
+      this.moveX = 0;
+      this.moveZ = 0;
+      this.jumpPressed = false;
+      this.jumpHeld = false;
+      this.isFlying = false;
+    }
   }
 
   attack(msg: AttackMessage): void {
@@ -905,7 +913,9 @@ export class OfflineArenaEngine {
     this.vy = 0;
     this.vz = 0;
     this.grounded = true;
+    this.jumpGraceUntil = 0;
     this.isFlying = false;
+    this.flightFuelMs = FLIGHT.MAX_FUEL_MS;
     this.flightUsedThisJump = false;
     this.hp = this.maxHp;
     this.posture = 0;
@@ -963,6 +973,55 @@ export class OfflineArenaEngine {
       return;
     }
 
+    const canMove = now >= this.staggeredUntil && now >= this.hurtUntil;
+    const jumpPressed = this.jumpPressed;
+    this.jumpPressed = false;
+
+    if (jumpPressed && canMove) {
+      if (this.grounded) {
+        const swift = now < this.swiftFeetUntil ? COMBAT.SWIFT_FEET_SPEED_MULT : 1;
+        this.vy = COMBAT.PLAYER_JUMP_VELOCITY * swift;
+        this.grounded = false;
+        this.jumpGraceUntil = now + 180;
+        this.flightUsedThisJump = false;
+      } else if (this.flightFuelMs > 40) {
+        this.jumpGraceUntil = now;
+        this.vy = Math.max(this.vy, FLIGHT.IGNITION_MIN_VY);
+      }
+    }
+
+    const canPropel =
+      canMove &&
+      !this.grounded &&
+      now >= this.jumpGraceUntil &&
+      this.jumpHeld &&
+      this.flightFuelMs > 0;
+    this.isFlying = canPropel;
+
+    if (canPropel) {
+      this.flightUsedThisJump = true;
+      const alphaY = 1 - Math.exp(-FLIGHT.THRUST_ACCEL_Y * dtSec);
+      this.vy += (FLIGHT.ASCEND_SPEED - this.vy) * alphaY;
+      this.y = Math.min(FLIGHT.MAX_Y, this.y + this.vy * dtSec);
+      if (this.y >= FLIGHT.MAX_Y) this.vy = Math.min(0, this.vy);
+      this.flightFuelMs = Math.max(0, this.flightFuelMs - dtSec * 1000);
+      if (this.flightFuelMs <= 0) this.isFlying = false;
+    } else if (!this.grounded) {
+      this.vy -= COMBAT.PLAYER_GRAVITY * dtSec;
+      this.y += this.vy * dtSec;
+      if (this.y <= 0) {
+        this.y = 0;
+        this.vy = 0;
+        this.grounded = true;
+        this.isFlying = false;
+        this.flightUsedThisJump = false;
+      }
+    }
+
+    if (this.grounded && !this.isFlying && this.y <= 0) {
+      this.flightFuelMs = Math.min(FLIGHT.MAX_FUEL_MS, this.flightFuelMs + FLIGHT.RECHARGE_PER_SEC * dtSec);
+    }
+
     if (now < this.dodgeUntil) {
       const stepDist = COMBAT.PLAYER_DODGE_SPEED * dtSec;
       const clamped = clampToArena(
@@ -976,10 +1035,11 @@ export class OfflineArenaEngine {
       this.z = clamped.z;
       this.dodgeRemainingMs = Math.max(0, this.dodgeUntil - now);
       this.moveAnim = "dodge";
-    } else if (now >= this.staggeredUntil && now >= this.hurtUntil) {
+    } else if (canMove) {
       const swiftMult = now < this.swiftFeetUntil ? COMBAT.SWIFT_FEET_SPEED_MULT : 1;
       const baseSpeed = this.isBlocking ? COMBAT.PLAYER_BLOCK_SPEED : COMBAT.PLAYER_MOVE_SPEED;
-      const speed = baseSpeed * swiftMult * (this.activeAttack ? 0.45 : 1);
+      const horizontalMode = this.grounded ? 1 : FLIGHT.FLY_SPEED_MULT;
+      const speed = baseSpeed * swiftMult * horizontalMode * (this.activeAttack ? 0.45 : 1);
       const clamped = clampToArena(
         this.x + this.moveX * speed * dtSec,
         this.z + this.moveZ * speed * dtSec,
@@ -991,30 +1051,6 @@ export class OfflineArenaEngine {
       this.z = clamped.z;
       const moving = Math.hypot(this.moveX, this.moveZ) > 0.05;
       this.moveAnim = !this.grounded ? (this.isFlying ? "fly" : "jump") : moving ? "run" : "idle";
-    }
-
-    if (this.jumpPressed && this.grounded) {
-      this.vy = COMBAT.PLAYER_JUMP_VELOCITY;
-      this.grounded = false;
-      this.jumpPressed = false;
-    } else if (this.jumpHeld && !this.grounded && this.flightFuelMs > 0 && this.vy < FLIGHT.ASCEND_SPEED) {
-      this.isFlying = true;
-      this.flightUsedThisJump = true;
-      this.vy = Math.min(FLIGHT.ASCEND_SPEED, this.vy + FLIGHT.THRUST_ACCEL_Y * dtSec);
-      this.flightFuelMs = Math.max(0, this.flightFuelMs - dtSec * 1000);
-    } else {
-      this.isFlying = false;
-      this.vy -= COMBAT.PLAYER_GRAVITY * dtSec;
-    }
-    this.jumpPressed = false;
-    this.y += this.vy * dtSec;
-    if (this.y <= 0) {
-      this.y = 0;
-      this.vy = 0;
-      this.grounded = true;
-      this.isFlying = false;
-      this.flightUsedThisJump = false;
-      this.flightFuelMs = Math.min(FLIGHT.MAX_FUEL_MS, this.flightFuelMs + FLIGHT.RECHARGE_PER_SEC * dtSec);
     }
 
     // Pickup collection
