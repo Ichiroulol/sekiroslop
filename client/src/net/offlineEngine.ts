@@ -157,6 +157,7 @@ export class OfflineArenaEngine {
   private ffaWinnerName = "";
   private ffaZoneOwnerId = "";
   private ffaZoneProgress = 0;
+  private ffaZoneMs = 0;
 
   private gateOpen = false;
   private gateOpenUntil = 0;
@@ -455,10 +456,22 @@ export class OfflineArenaEngine {
       return;
     }
     if (Number.isFinite(yaw)) this.yaw = yaw;
+    const artCooldowns: Partial<Record<ExperimentalArtKind, number>> = {
+      sakura_dance: 7500,
+      mortal_draw: 10000,
+      mortal_draw_empowered: 10000,
+      ichimonji_double: 7500,
+      ashina_cross: 6500,
+      dragon_flash: 9000,
+      whirlwind_slash: 5500,
+      shadowrush: 8500,
+      spiral_cloud_passage: 10000,
+      one_mind: 11500,
+    };
     if (!preview) {
       this.isBlocking = false;
       this.activeAttack = null;
-      this.artReadyAt[artKind] = now + 5500;
+      this.artReadyAt[artKind] = now + (artCooldowns[artKind] ?? 6500);
     }
 
     this.cb.onExperimentalArt({
@@ -692,6 +705,7 @@ export class OfflineArenaEngine {
     this.ffaWinnerName = "";
     this.ffaZoneOwnerId = "";
     this.ffaZoneProgress = 0;
+    this.ffaZoneMs = 0;
     this.team = mode === "team_3v3" ? "red" : "";
     if (!this.alive) this.revivePlayer();
   }
@@ -981,7 +995,7 @@ export class OfflineArenaEngine {
       this.nextPickupSpawnAt = now + COMBAT.PICKUP_RESPAWN_MS;
     }
 
-    this.stepModes(now);
+    this.stepModes(now, dtSec * 1000);
 
     // Player posture decay (matches CombatEngine.ts: faster while blocking & Posture Tonic, slower at low HP)
     if (this.alive && this.posture > 0 && now >= this.staggeredUntil) {
@@ -1641,7 +1655,7 @@ export class OfflineArenaEngine {
     }
   }
 
-  private stepModes(now: number): void {
+  private stepModes(now: number, deltaMs: number): void {
     if (this.waveActive) {
       const living = [...this.enemies.values()].filter((e) => e.alive).length;
       if (this.waveQueue.length > 0 && living < this.waveMaxConcurrent && now >= this.nextWaveSpawnAt) {
@@ -1693,17 +1707,34 @@ export class OfflineArenaEngine {
       }
     }
 
-    if (this.gameMode === "ffa" && !this.ffaWinnerName && this.ffaScore >= FFA_CONFIG.TARGET_SCORE) {
-      this.ffaWinnerName = this.name;
-      this.enemies.clear();
-      this.cb.onCombatEvent({
-        kind: "ffa_win",
-        x: 0,
-        y: 2.5,
-        z: 0,
-        winnerName: this.name,
-        score: FFA_CONFIG.TARGET_SCORE,
-      });
+    if (this.gameMode === "ffa" && !this.ffaWinnerName) {
+      if (this.alive && Math.hypot(this.x, this.z) <= FFA_CONFIG.RING_RADIUS) {
+        this.ffaZoneOwnerId = OFFLINE_SESSION_ID;
+        this.ffaZoneMs += deltaMs;
+        this.abilityReadyAt = Math.max(0, this.abilityReadyAt - deltaMs);
+        this.ffaZoneProgress = Math.min(1, this.ffaZoneMs / FFA_CONFIG.RING_HOLD_MS);
+        if (this.ffaZoneMs >= FFA_CONFIG.RING_HOLD_MS) {
+          this.ffaZoneMs = 0;
+          this.ffaZoneProgress = 0;
+          this.ffaScore += 1;
+        }
+      } else {
+        this.ffaZoneOwnerId = "";
+        this.ffaZoneMs = 0;
+        this.ffaZoneProgress = 0;
+      }
+      if (this.ffaScore >= FFA_CONFIG.TARGET_SCORE) {
+        this.ffaWinnerName = this.name;
+        this.enemies.clear();
+        this.cb.onCombatEvent({
+          kind: "ffa_win",
+          x: 0,
+          y: 2.5,
+          z: 0,
+          winnerName: this.name,
+          score: FFA_CONFIG.TARGET_SCORE,
+        });
+      }
     }
   }
 
