@@ -86,6 +86,7 @@ interface OfflineEnemy {
   isBlocking: boolean;
   telegraph: string;
   alive: boolean;
+  deadAt: number;
   team: TeamSide | "";
   combatArt: string;
   isBot: boolean;
@@ -95,6 +96,7 @@ interface OfflineEnemy {
   windupUntil: number;
   attackEndsAt: number;
   attackCooldownUntil: number;
+  nextBlockDecisionAt: number;
   hitApplied: boolean;
   strafeDir: number;
 }
@@ -181,6 +183,7 @@ export class OfflineArenaEngine {
   private vz = 0;
   private grounded = true;
   private jumpGraceUntil = 0;
+  private lastMoveAt = 0;
   private moveX = 0;
   private moveZ = 0;
   private jumpPressed = false;
@@ -248,6 +251,7 @@ export class OfflineArenaEngine {
   start(): void {
     const now = Date.now();
     this.lastTickAt = now;
+    this.lastMoveAt = now;
     this.spawnPickups(3);
     this.nextPickupSpawnAt = now + COMBAT.PICKUP_RESPAWN_MS;
     this.emitSnapshot(now);
@@ -265,6 +269,7 @@ export class OfflineArenaEngine {
     if (!this.alive || !msg) return;
     if (!Number.isSafeInteger(msg.sequence) || msg.sequence <= this.lastMoveSeq) return;
     if (!Number.isFinite(msg.moveX) || !Number.isFinite(msg.moveZ) || !Number.isFinite(msg.yaw)) return;
+    const now = Date.now();
     const mag = Math.hypot(msg.moveX, msg.moveZ);
     const scale = mag > 1 ? 1 / mag : 1;
     this.moveX = msg.moveX * scale;
@@ -272,8 +277,9 @@ export class OfflineArenaEngine {
     if (msg.jumpPressed) this.jumpPressed = true;
     this.jumpHeld = Boolean(msg.jumpHeld);
     this.lastMoveSeq = msg.sequence;
+    this.lastMoveAt = now;
     this.yaw = msg.yaw;
-    if (Date.now() < this.staggeredUntil) {
+    if (now < this.staggeredUntil) {
       this.moveX = 0;
       this.moveZ = 0;
       this.jumpPressed = false;
@@ -434,7 +440,6 @@ export class OfflineArenaEngine {
     if (!this.alive) return;
     if (!Object.prototype.hasOwnProperty.call(EXPERIMENTAL_ARTS, art)) return;
     const artKind = art as ExperimentalArtKind;
-    const spec = EXPERIMENTAL_ARTS[artKind];
     const now = Date.now();
 
     if (
@@ -467,9 +472,10 @@ export class OfflineArenaEngine {
 
     if (preview) return;
 
-    // Immediate offline melee/AoE resolve in front of the player
     const fwd = forwardFromYaw(this.yaw);
-    const dmg = Math.round((artKind === "mortal_draw_empowered" ? 36 : 26) * (now < this.furyUntil ? COMBAT.FURY_DAMAGE_MULT : 1));
+    const dmg = Math.round(
+      (artKind === "mortal_draw_empowered" ? 36 : 26) * (now < this.furyUntil ? COMBAT.FURY_DAMAGE_MULT : 1)
+    );
     const postureDmg = Math.round(dmg * 1.15);
     this.enemies.forEach((e) => {
       if (!e.alive || (this.team && e.team === this.team)) return;
@@ -479,7 +485,7 @@ export class OfflineArenaEngine {
       if (dist > 4.2) return;
       const dot = dist > 0.01 ? (dx / dist) * fwd.x + (dz / dist) * fwd.z : 1;
       if (dot < -0.25) return;
-      this.damageEnemy(e, dmg, postureDmg, true, now);
+      this.damageEnemy(e, dmg, postureDmg, true, OFFLINE_SESSION_ID, this.name, now);
     });
   }
 
@@ -499,7 +505,8 @@ export class OfflineArenaEngine {
     this.selectedAbility = ability;
     this.abilityReadyAt = now + spec.cooldownMs;
     this.itemAnimUntil = now + 380;
-    this.itemAnimName = ability === "fireball" ? "cast_fireball" : ability === "arcane_spell" ? "cast_arcane" : "shoot_stun";
+    this.itemAnimName =
+      ability === "fireball" ? "cast_fireball" : ability === "arcane_spell" ? "cast_arcane" : "shoot_stun";
 
     const fwd = forwardFromYaw(yaw);
     const ox = this.x + fwd.x * 0.95;
@@ -579,6 +586,15 @@ export class OfflineArenaEngine {
     this.gateOpenUntil = now + 3200;
     this.gateCooldownUntil = now + COMBAT.GATE_COOLDOWN_MS;
     this.gateActivations += 1;
+
+    this.cb.onCombatEvent({
+      kind: "gate_open",
+      x: ARENA.NORTH_GATE.x,
+      y: 2.2,
+      z: ARENA.NORTH_GATE.z,
+      attackerId: OFFLINE_SESSION_ID,
+      attackerName: this.name,
+    });
 
     if (this.gameMode === "boss_rush") {
       const nextTrial = Math.min(BOSS_RUSH_TRIALS.length, this.bossTrial + 1);
@@ -670,6 +686,7 @@ export class OfflineArenaEngine {
     this.teamBlueScore = 0;
     this.teamRoundWinner = "";
     this.teamMatchWinner = "";
+    this.teamIntermissionUntil = 0;
     this.ffaWinnerName = "";
     this.ffaZoneOwnerId = "";
     this.ffaZoneProgress = 0;
@@ -710,6 +727,7 @@ export class OfflineArenaEngine {
     this.ffaZoneOwnerId = "";
     this.ffaZoneProgress = 0;
     this.enemies.clear();
+    this.projectiles.clear();
     this.revivePlayer();
     const kinds: EnemyKind[] = ["mist_shinobi", "pyromancer", "assassin", "stun_drone", "dire_wolf"];
     for (let i = 0; i < FFA_CONFIG.BOT_COUNT; i++) {
@@ -749,6 +767,7 @@ export class OfflineArenaEngine {
     this.teamRoundActive = true;
     this.teamRoundWinner = "";
     this.enemies.clear();
+    this.projectiles.clear();
     this.revivePlayer();
     const myTeam: TeamSide = this.team === "blue" ? "blue" : "red";
     this.x = myTeam === "red" ? -14.5 : 14.5;
@@ -758,7 +777,6 @@ export class OfflineArenaEngine {
     const allyTeam = myTeam;
     const foeTeam: TeamSide = myTeam === "red" ? "blue" : "red";
     const botKinds: EnemyKind[] = ["legionary", "assassin", "skirmisher"];
-    // 2 AI allies + 3 AI opponents
     for (let i = 0; i < 2; i++) {
       this.spawnEnemy(botKinds[i % botKinds.length], 1.0, allyTeam, true, i);
     }
@@ -803,24 +821,30 @@ export class OfflineArenaEngine {
   ): void {
     const arch = ENEMY_ARCHETYPES[kind] ?? ENEMY_ARCHETYPES.skirmisher;
     const id = `off_enemy_${this.nextEnemySeq++}`;
-    let sx = (Math.random() - 0.5) * 14;
-    let sz = -ARENA.NORTH_GATE.z * 0.55 + (Math.random() - 0.5) * 4;
+    let sx = (Math.random() - 0.5) * 10;
+    let sz = ARENA.NORTH_GATE.emergeZ + (Math.random() - 0.5) * 3;
     if (team === "red") {
       sx = -14.5;
       sz = (slotOffset - 0.5) * 4;
     } else if (team === "blue") {
       sx = 14.5;
       sz = (slotOffset - 1) * 4;
+    } else if (this.gameMode === "ffa") {
+      const angle = Math.random() * Math.PI * 2;
+      sx = Math.cos(angle) * 14;
+      sz = Math.sin(angle) * 14;
     }
+    const clamped = clampToArena(sx, sz, ARENA.ENTITY_RADIUS, false, this.arenaMap);
     const maxHp = Math.round(arch.maxHp * hpScale);
+    const now = Date.now();
     this.enemies.set(id, {
       id,
       name: isBot ? `${arch.name} [AI]` : arch.name,
       kind,
-      x: sx,
+      x: clamped.x,
       y: 0,
-      z: sz,
-      yaw: yawFromDelta(this.x - sx, this.z - sz),
+      z: clamped.z,
+      yaw: yawFromDelta(this.x - clamped.x, this.z - clamped.z),
       hp: maxHp,
       maxHp,
       posture: 0,
@@ -830,6 +854,7 @@ export class OfflineArenaEngine {
       isBlocking: false,
       telegraph: "",
       alive: true,
+      deadAt: 0,
       team,
       combatArt: "ashina_cross",
       isBot,
@@ -838,7 +863,8 @@ export class OfflineArenaEngine {
       lastPostureHitAt: 0,
       windupUntil: 0,
       attackEndsAt: 0,
-      attackCooldownUntil: Date.now() + 900,
+      attackCooldownUntil: now + 900,
+      nextBlockDecisionAt: now + 600,
       hitApplied: false,
       strafeDir: Math.random() < 0.5 ? -1 : 1,
     });
@@ -851,11 +877,12 @@ export class OfflineArenaEngine {
       const kind = ALL_POWERUP_KINDS[Math.floor(Math.random() * ALL_POWERUP_KINDS.length)];
       const angle = Math.random() * Math.PI * 2;
       const r = 6 + Math.random() * (ARENA.PLAYABLE_RADIUS - 10);
+      const pos = clampToArena(Math.cos(angle) * r, Math.sin(angle) * r, 0.9, false, this.arenaMap);
       this.pickups.set(id, {
         id,
         kind,
-        x: Math.cos(angle) * r,
-        z: Math.sin(angle) * r,
+        x: pos.x,
+        z: pos.z,
       });
     }
   }
@@ -912,6 +939,10 @@ export class OfflineArenaEngine {
     this.vx = 0;
     this.vy = 0;
     this.vz = 0;
+    this.moveX = 0;
+    this.moveZ = 0;
+    this.jumpPressed = false;
+    this.jumpHeld = false;
     this.grounded = true;
     this.jumpGraceUntil = 0;
     this.isFlying = false;
@@ -926,6 +957,7 @@ export class OfflineArenaEngine {
     this.dodgeUntil = 0;
     this.dodgeRemainingMs = 0;
     this.activeAttack = null;
+    this.moveAnim = "idle";
   }
 
   private step(): void {
@@ -935,42 +967,59 @@ export class OfflineArenaEngine {
 
     if (this.gateOpen && now >= this.gateOpenUntil) this.gateOpen = false;
 
-    // 1. Player movement, jump, flight, dodge
     this.stepPlayer(now, dtSec);
-
-    // 2. Player melee active hit window
     this.stepPlayerAttack(now);
-
-    // 3. Projectiles
     this.stepProjectiles(now, dtSec);
-
-    // 4. Enemies & AI
     this.stepEnemies(now, dtSec);
 
-    // 5. Pickups
     if (this.pickups.size < COMBAT.MAX_ARENA_PICKUPS && now >= this.nextPickupSpawnAt) {
       this.spawnPickups(1);
       this.nextPickupSpawnAt = now + COMBAT.PICKUP_RESPAWN_MS;
     }
 
-    // 6. Wave / Team / FFA progression
     this.stepModes(now);
 
-    // 7. Posture decay
+    // Player posture decay
     if (this.alive && !this.isBlocking && now - this.lastPostureHitAt > COMBAT.POSTURE_DECAY_DELAY_MS) {
       const rate = now < this.tonicUntil ? COMBAT.POSTURE_DECAY_PER_SEC * 2 : COMBAT.POSTURE_DECAY_PER_SEC;
       this.posture = Math.max(0, this.posture - rate * dtSec);
     }
+
+    // Enemy posture decay
+    this.enemies.forEach((e) => {
+      if (e.alive && !e.isBlocking && now >= e.staggeredUntil && now - e.lastPostureHitAt > COMBAT.POSTURE_DECAY_DELAY_MS) {
+        e.posture = Math.max(0, e.posture - COMBAT.POSTURE_DECAY_PER_SEC * 0.85 * dtSec);
+      }
+    });
 
     this.emitSnapshot(now);
   }
 
   private stepPlayer(now: number, dtSec: number): void {
     if (!this.alive) {
-      if (this.respawnMode === "infinite" && now - this.deadAt >= COMBAT.RESPAWN_DELAY_MS) {
+      const canAutoRespawn =
+        this.gameMode === "ffa" ||
+        (this.gameMode !== "team_3v3" &&
+          (this.respawnMode === "infinite" || !this.waveActive || this.respawnMode === "wave_end"));
+      if (canAutoRespawn && now - this.deadAt >= COMBAT.RESPAWN_DELAY_MS) {
+        if ((this.gameMode === "waves" || this.gameMode === "boss_rush") && this.respawnMode === "wave_end" && this.waveActive) {
+          // Solo wipe in wave_end mode resets the current wave so the player is never soft-locked
+          this.waveActive = false;
+          this.waveQueue = [];
+          this.enemies.clear();
+          this.projectiles.clear();
+          this.wave = Math.max(0, this.wave - 1);
+          if (this.gameMode === "boss_rush") this.bossTrial = Math.max(0, this.bossTrial - 1);
+        }
         this.revivePlayer();
       }
       return;
+    }
+
+    if (now - this.lastMoveAt > 150) {
+      this.moveX = 0;
+      this.moveZ = 0;
+      this.jumpHeld = false;
     }
 
     const canMove = now >= this.staggeredUntil && now >= this.hurtUntil;
@@ -1023,10 +1072,11 @@ export class OfflineArenaEngine {
     }
 
     if (now < this.dodgeUntil) {
-      const stepDist = COMBAT.PLAYER_DODGE_SPEED * dtSec;
+      this.vx = this.dodgeDirX * COMBAT.PLAYER_DODGE_SPEED;
+      this.vz = this.dodgeDirZ * COMBAT.PLAYER_DODGE_SPEED;
       const clamped = clampToArena(
-        this.x + this.dodgeDirX * stepDist,
-        this.z + this.dodgeDirZ * stepDist,
+        this.x + this.vx * dtSec,
+        this.z + this.vz * dtSec,
         ARENA.ENTITY_RADIUS,
         false,
         this.arenaMap
@@ -1040,9 +1090,11 @@ export class OfflineArenaEngine {
       const baseSpeed = this.isBlocking ? COMBAT.PLAYER_BLOCK_SPEED : COMBAT.PLAYER_MOVE_SPEED;
       const horizontalMode = this.grounded ? 1 : FLIGHT.FLY_SPEED_MULT;
       const speed = baseSpeed * swiftMult * horizontalMode * (this.activeAttack ? 0.45 : 1);
+      this.vx = this.moveX * speed;
+      this.vz = this.moveZ * speed;
       const clamped = clampToArena(
-        this.x + this.moveX * speed * dtSec,
-        this.z + this.moveZ * speed * dtSec,
+        this.x + this.vx * dtSec,
+        this.z + this.vz * dtSec,
         ARENA.ENTITY_RADIUS,
         false,
         this.arenaMap
@@ -1051,11 +1103,14 @@ export class OfflineArenaEngine {
       this.z = clamped.z;
       const moving = Math.hypot(this.moveX, this.moveZ) > 0.05;
       this.moveAnim = !this.grounded ? (this.isFlying ? "fly" : "jump") : moving ? "run" : "idle";
+    } else {
+      this.vx = 0;
+      this.vz = 0;
     }
 
     // Pickup collection
     this.pickups.forEach((pu, id) => {
-      if (Math.hypot(this.x - pu.x, this.z - pu.z) <= 1.65) {
+      if (Math.hypot(this.x - pu.x, this.z - pu.z) <= COMBAT.PICKUP_COLLECT_RADIUS) {
         const slot = this.belt.find((s) => s.kind === pu.kind) ?? this.belt.find((s) => s.kind === "");
         if (slot) {
           slot.kind = pu.kind;
@@ -1106,12 +1161,24 @@ export class OfflineArenaEngine {
         Math.round(spec.hpDamage * dmgMult),
         Math.round(spec.postureDamage * dmgMult),
         isHeavy,
+        OFFLINE_SESSION_ID,
+        this.name,
         now
       );
     });
   }
 
-  private damageEnemy(e: OfflineEnemy, hpDmg: number, postureDmg: number, heavy: boolean, now: number): void {
+  private damageEnemy(
+    e: OfflineEnemy,
+    hpDmg: number,
+    postureDmg: number,
+    heavy: boolean,
+    attackerId: string,
+    attackerName: string,
+    now: number,
+    stunMs = 0
+  ): void {
+    if (!e.alive) return;
     if (e.isBlocking && now >= e.staggeredUntil) {
       e.posture = Math.min(e.maxPosture, e.posture + Math.round(postureDmg * 0.7));
       e.lastPostureHitAt = now;
@@ -1120,24 +1187,31 @@ export class OfflineArenaEngine {
         x: e.x,
         y: 1.3,
         z: e.z,
-        attackerId: OFFLINE_SESSION_ID,
+        attackerId,
         targetId: e.id,
       });
     } else {
-      e.hp = Math.max(0, e.hp - hpDmg);
+      const staggerMult = now < e.staggeredUntil ? COMBAT.STAGGER_DAMAGE_MULT : 1;
+      const finalHpDmg = Math.round(hpDmg * staggerMult);
+      e.hp = Math.max(0, e.hp - finalHpDmg);
       e.posture = Math.min(e.maxPosture, e.posture + postureDmg);
       e.lastPostureHitAt = now;
       e.hurtUntil = now + 260;
+      if (stunMs > 0) {
+        e.staggeredUntil = Math.max(e.staggeredUntil, now + stunMs);
+        e.windupUntil = 0;
+        e.isBlocking = false;
+      }
       this.cb.onCombatEvent({
         kind: "hit",
         x: e.x,
         y: 1.3,
         z: e.z,
-        attackerId: OFFLINE_SESSION_ID,
-        attackerName: this.name,
+        attackerId,
+        attackerName,
         targetId: e.id,
         targetName: e.name,
-        damage: hpDmg,
+        damage: finalHpDmg,
         heavy,
       });
     }
@@ -1152,7 +1226,7 @@ export class OfflineArenaEngine {
         x: e.x,
         y: 1.4,
         z: e.z,
-        attackerId: OFFLINE_SESSION_ID,
+        attackerId,
         targetId: e.id,
         targetName: e.name,
       });
@@ -1160,17 +1234,22 @@ export class OfflineArenaEngine {
 
     if (e.hp <= 0) {
       e.alive = false;
+      e.deadAt = now;
       e.action = "dead";
-      this.kills += 1;
+      e.isBlocking = false;
+      e.telegraph = "";
       this.skeletonsDefeated += 1;
-      if (this.gameMode === "ffa") this.ffaScore += 1;
+      if (attackerId === OFFLINE_SESSION_ID) {
+        this.kills += 1;
+        if (this.gameMode === "ffa") this.ffaScore += 1;
+      }
       this.cb.onCombatEvent({
         kind: "kill",
         x: e.x,
         y: 1.2,
         z: e.z,
-        attackerId: OFFLINE_SESSION_ID,
-        attackerName: this.name,
+        attackerId,
+        attackerName,
         targetId: e.id,
         targetName: e.name,
         enemyKind: e.kind,
@@ -1188,12 +1267,14 @@ export class OfflineArenaEngine {
         const tgt = this.enemies.get(p.homingTargetId);
         if (tgt && tgt.alive) {
           const dx = tgt.x - p.x;
+          const dy = (tgt.y + 1.1) - p.y;
           const dz = tgt.z - p.z;
-          const dist = Math.hypot(dx, dz);
+          const dist = Math.hypot(dx, dy, dz);
           if (dist > 0.2) {
-            const speed = Math.hypot(p.vx, p.vz) || 14;
-            p.vx = (p.vx * 0.85) + (dx / dist) * speed * 0.15;
-            p.vz = (p.vz * 0.85) + (dz / dist) * speed * 0.15;
+            const speed = Math.hypot(p.vx, p.vy, p.vz) || 14;
+            p.vx = p.vx * 0.85 + (dx / dist) * speed * 0.15;
+            p.vy = p.vy * 0.85 + (dy / dist) * speed * 0.15;
+            p.vz = p.vz * 0.85 + (dz / dist) * speed * 0.15;
           }
         }
       }
@@ -1201,26 +1282,41 @@ export class OfflineArenaEngine {
       p.y += p.vy * dtSec;
       p.z += p.vz * dtSec;
 
-      if (Math.hypot(p.x, p.z) > ARENA.PLAYABLE_RADIUS || p.y < 0) {
+      if (Math.hypot(p.x, p.z) > ARENA.PLAYABLE_RADIUS || p.y < 0 || p.y > 14) {
         this.projectiles.delete(id);
         return;
       }
 
       if (p.ownerId === OFFLINE_SESSION_ID) {
+        let hitEnemy: OfflineEnemy | null = null;
         for (const e of this.enemies.values()) {
           if (!e.alive || (this.team && e.team === this.team)) continue;
-          if (Math.hypot(e.x - p.x, e.z - p.z) <= (p.aoeRadius ?? 1.2)) {
-            this.damageEnemy(e, p.hpDamage, p.postureDamage, true, now);
-            this.cb.onCombatEvent({
-              kind: "spell_cast",
-              x: p.x,
-              y: p.y,
-              z: p.z,
-              attackerId: OFFLINE_SESSION_ID,
-            });
-            this.projectiles.delete(id);
+          const horiz = Math.hypot(e.x - p.x, e.z - p.z);
+          const vert = Math.abs(e.y + 1.1 - p.y);
+          if (horiz <= 1.25 && vert <= 1.8) {
+            hitEnemy = e;
             break;
           }
+        }
+        if (hitEnemy) {
+          if (p.aoeRadius && p.aoeRadius > 1.25) {
+            for (const e of this.enemies.values()) {
+              if (!e.alive || (this.team && e.team === this.team)) continue;
+              if (Math.hypot(e.x - p.x, e.z - p.z) <= p.aoeRadius) {
+                this.damageEnemy(e, p.hpDamage, p.postureDamage, true, OFFLINE_SESSION_ID, this.name, now, p.stunMs ?? 0);
+              }
+            }
+          } else {
+            this.damageEnemy(hitEnemy, p.hpDamage, p.postureDamage, true, OFFLINE_SESSION_ID, this.name, now, p.stunMs ?? 0);
+          }
+          this.cb.onCombatEvent({
+            kind: "spell_cast",
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            attackerId: OFFLINE_SESSION_ID,
+          });
+          this.projectiles.delete(id);
         }
       }
     });
@@ -1229,11 +1325,17 @@ export class OfflineArenaEngine {
   private stepEnemies(now: number, dtSec: number): void {
     this.enemies.forEach((e, id) => {
       if (!e.alive) {
-        if (now - e.hurtUntil > 2200) this.enemies.delete(id);
+        if (now - e.deadAt > 2200) this.enemies.delete(id);
         return;
       }
       if (now < e.staggeredUntil) {
         e.action = "staggered";
+        e.isBlocking = false;
+        e.telegraph = "";
+        return;
+      }
+      if (now < e.hurtUntil && e.windupUntil === 0) {
+        e.action = "hurt";
         return;
       }
 
@@ -1260,6 +1362,7 @@ export class OfflineArenaEngine {
 
       if (!Number.isFinite(bestDist)) {
         e.action = "idle";
+        e.isBlocking = false;
         return;
       }
 
@@ -1278,7 +1381,15 @@ export class OfflineArenaEngine {
             if (targetIsPlayer) {
               this.applyHitToPlayer(atkSpec.hpDamage, atkSpec.postureDamage, e.attackKind === "heavy", e, now);
             } else if (botTarget) {
-              this.damageEnemy(botTarget, atkSpec.hpDamage, atkSpec.postureDamage, e.attackKind === "heavy", now);
+              this.damageEnemy(
+                botTarget,
+                atkSpec.hpDamage,
+                atkSpec.postureDamage,
+                e.attackKind === "heavy",
+                e.id,
+                e.name,
+                now
+              );
             }
           }
         }
@@ -1299,7 +1410,7 @@ export class OfflineArenaEngine {
         );
         e.x = clamped.x;
         e.z = clamped.z;
-        e.action = "run";
+        e.action = "chase";
         e.isBlocking = false;
       } else if (now >= e.attackCooldownUntil) {
         const isHeavy = Math.random() < 0.35;
@@ -1311,8 +1422,11 @@ export class OfflineArenaEngine {
         e.hitApplied = false;
         e.isBlocking = false;
       } else {
-        e.action = "idle";
-        e.isBlocking = Math.random() < 0.3;
+        if (now >= e.nextBlockDecisionAt) {
+          e.nextBlockDecisionAt = now + 700 + Math.random() * 500;
+          e.isBlocking = arch.canBlock && Math.random() < 0.35;
+        }
+        e.action = e.isBlocking ? "block" : "idle";
       }
     });
   }
@@ -1343,8 +1457,7 @@ export class OfflineArenaEngine {
         });
         return;
       }
-      const ironMult = now < this.ironWillUntil ? COMBAT.IRON_WILL_DAMAGE_MULT : 1;
-      this.posture = Math.min(this.maxPosture, this.posture + Math.round(postureDmg * ironMult));
+      this.posture = Math.min(this.maxPosture, this.posture + postureDmg);
       this.lastPostureHitAt = now;
       this.cb.onCombatEvent({
         kind: "block",
@@ -1370,7 +1483,8 @@ export class OfflineArenaEngine {
       return;
     }
 
-    const actualDmg = this.infiniteHealth ? 0 : dmg;
+    const ironMult = now < this.ironWillUntil ? COMBAT.IRON_WILL_DAMAGE_MULT : 1;
+    const actualDmg = this.infiniteHealth ? 0 : Math.round(dmg * ironMult);
     this.hp = Math.max(0, this.hp - actualDmg);
     this.hurtUntil = now + 260;
     this.cb.onCombatEvent({
@@ -1390,6 +1504,13 @@ export class OfflineArenaEngine {
       this.alive = false;
       this.deadAt = now;
       this.deaths += 1;
+      this.activeAttack = null;
+      this.isBlocking = false;
+      this.isFlying = false;
+      this.moveX = 0;
+      this.moveZ = 0;
+      this.vx = 0;
+      this.vz = 0;
       this.cb.onCombatEvent({
         kind: "kill",
         x: this.x,
@@ -1413,6 +1534,9 @@ export class OfflineArenaEngine {
       }
       if (this.waveQueue.length === 0 && living === 0) {
         this.waveActive = false;
+        if (this.alive) {
+          this.hp = Math.min(this.maxHp, this.hp + COMBAT.WAVE_CLEAR_HEAL_HP);
+        }
         this.cb.onCombatEvent({
           kind: "wave_clear",
           x: 0,
@@ -1440,7 +1564,8 @@ export class OfflineArenaEngine {
           else if (winner === "blue") this.teamBlueScore += 1;
           if (this.teamRedScore >= 3 || this.teamBlueScore >= 3 || this.teamRound >= 5) {
             this.teamMatchActive = false;
-            this.teamMatchWinner = this.teamRedScore > this.teamBlueScore ? "red" : this.teamBlueScore > this.teamRedScore ? "blue" : "draw";
+            this.teamMatchWinner =
+              this.teamRedScore > this.teamBlueScore ? "red" : this.teamBlueScore > this.teamRedScore ? "blue" : "draw";
           } else {
             this.teamIntermissionUntil = now + 3200;
           }
@@ -1476,7 +1601,7 @@ export class OfflineArenaEngine {
       combatArtCooldownMs: Math.max(0, (this.artReadyAt[this.selectedArt] ?? 0) - now),
       selectedAbility: this.selectedAbility,
       abilityCooldownMs: Math.max(0, this.abilityReadyAt - now),
-      flightFuelMs: this.flightFuelMs,
+      flightFuelMs: Math.round(this.flightFuelMs),
       isFlying: this.isFlying,
       lastMoveSeq: this.lastMoveSeq,
       velocityX: this.vx,
@@ -1495,23 +1620,25 @@ export class OfflineArenaEngine {
       maxHp: this.maxHp,
       posture: this.posture,
       maxPosture: this.maxPosture,
-      action: this.activeAttack
-        ? this.activeAttack.kind
-        : now < this.itemAnimUntil
-          ? this.itemAnimName
-          : now < this.staggeredUntil
-            ? "staggered"
-            : now < this.dodgeUntil
-              ? "dodge"
-              : this.isBlocking
-                ? "block"
-                : this.isFlying && this.y > 0.25
-                  ? "fly"
-                  : this.y > 0.15
-                    ? "jump"
-                    : Math.hypot(this.moveX, this.moveZ) > 0.05
-                      ? "move"
-                      : "idle",
+      action: !this.alive
+        ? "dead"
+        : this.activeAttack
+          ? this.activeAttack.kind
+          : now < this.itemAnimUntil
+            ? this.itemAnimName
+            : now < this.staggeredUntil
+              ? "staggered"
+              : now < this.dodgeUntil
+                ? "dodge"
+                : this.isBlocking
+                  ? "block"
+                  : this.isFlying && this.y > 0.25
+                    ? "fly"
+                    : this.y > 0.15
+                      ? "jump"
+                      : Math.hypot(this.moveX, this.moveZ) > 0.05
+                        ? "move"
+                        : "idle",
       isBlocking: this.isBlocking,
       alive: this.alive,
       respawnTimer: this.alive ? 0 : Math.max(0, Math.ceil((COMBAT.RESPAWN_DELAY_MS - (now - this.deadAt)) / 1000)),
