@@ -32,6 +32,7 @@ import {
 } from "@sekiroslop/shared";
 import { soundEngine } from "../audio/SoundEngine";
 import { resetHitStop, triggerHitStop } from "../lib/hitStop";
+import { OFFLINE_SESSION_ID, OfflineArenaEngine } from "./offlineEngine";
 import type { BurstEffect } from "../scene/CombatVFX";
 import type { SlashEffect } from "../scene/SlashVFX";
 import {
@@ -289,6 +290,19 @@ export function useColosseumRoom() {
   const [chatMessages, setChatMessages] = useState<PartyChatMessage[]>([]);
 
   const roomRef = useRef<Room | null>(null);
+  const offlineRef = useRef<OfflineArenaEngine | null>(null);
+  const sessionIdRef = useRef<string>("");
+  const combatEventRef = useRef<(ev: CombatEventPayload) => void>(() => {});
+  const experimentalArtRef = useRef<(ev: {
+    art: string;
+    attackerId: string;
+    attackerName?: string;
+    x: number;
+    y: number;
+    z: number;
+    yaw: number;
+    preview?: boolean;
+  }) => void>(() => {});
   const pingTimerRef = useRef<number | null>(null);
   const worldRef = useRef<RoomWorldSnapshot>(createEmptyWorldSnapshot());
   const lastHudSigRef = useRef("");
@@ -356,9 +370,58 @@ export function useColosseumRoom() {
     }, durationMs);
   }, []);
 
+  const applyWorldSnapshot = useCallback((snapshot: RoomWorldSnapshot) => {
+    const { players, enemies, pickups } = snapshot;
+
+    const currentHeavyIds = new Set<string>();
+    let triggerHeavyWarning = false;
+    for (const e of enemies) {
+      if (e.alive && e.telegraph === "heavy") {
+        currentHeavyIds.add(e.id);
+        if (!prevHeavyTelegraphIdsRef.current.has(e.id)) {
+          triggerHeavyWarning = true;
+        }
+      }
+    }
+    prevHeavyTelegraphIdsRef.current = currentHeavyIds;
+    worldRef.current = snapshot;
+
+    let sig =
+      `${snapshot.roomCode}|${snapshot.hostSessionId}|${snapshot.respawnMode}|${snapshot.arenaMap}|${snapshot.skeletonsDefeated}|` +
+      `m:${snapshot.gameMode}:${snapshot.bossTrial}:${snapshot.bossTrialTitle}:${snapshot.ffaWinnerName}:${snapshot.ffaTargetScore}:${snapshot.ffaZoneOwnerId}:${Math.round(snapshot.ffaZoneProgress * 100)}:` +
+      `${snapshot.teamFillBots ? 1 : 0}:${snapshot.teamMatchActive ? 1 : 0}:${snapshot.teamRoundActive ? 1 : 0}:${snapshot.teamRound}/${snapshot.teamMaxRounds}:` +
+      `${snapshot.teamRedScore}-${snapshot.teamBlueScore}:${snapshot.teamRoundWinner}:${snapshot.teamMatchWinner}:${Math.ceil(snapshot.teamIntermissionMs / 1000)}|` +
+      `w:${snapshot.wave}:${snapshot.waveActive ? 1 : 0}:${snapshot.waveTitle}:${snapshot.enemiesRemaining}/${snapshot.totalEnemiesInWave}|` +
+      `g:${snapshot.northGate.open}:${Math.ceil(snapshot.northGate.openProgress * 100)}:${Math.ceil(snapshot.northGate.cooldownMs / 1000)}:${snapshot.northGate.activations}|`;
+
+    for (const pickup of pickups) sig += `pu:${pickup.id}:${pickup.kind}|`;
+    for (const p of players) {
+      sig += `p:${p.id}:${p.name}:${p.slot}:${p.team}:${p.skin}:${p.selectedArt}:${Math.ceil(p.combatArtCooldownMs / 100)}:` +
+        `${p.selectedAbility}:${Math.ceil(p.abilityCooldownMs / 100)}:${Math.ceil(p.flightFuelMs / 100)}:${p.isFlying ? 1 : 0}:${p.moveAnim}:${p.shockedMs > 0 ? 1 : 0}:` +
+        `${p.ffaScore}:${p.infiniteHealth ? 1 : 0}:${p.pingMs}:${Math.round(p.hp)}:${Math.round((p.hp / Math.max(1, p.maxHp)) * 100)}:` +
+        `${Math.round((p.posture / Math.max(1, p.maxPosture)) * 100)}:${p.action}:${p.isBlocking ? 1 : 0}:` +
+        `${p.alive ? 1 : 0}:${p.respawnTimer}:${Math.ceil(p.whirlwindCdMs / 100)}:${p.counterReadyMs > 0 ? 1 : 0}:` +
+        `${Math.ceil(p.furyMs / 100)}:${Math.ceil(p.ironWillMs / 100)}:${Math.ceil(p.swiftFeetMs / 100)}:${Math.ceil(p.tonicMs / 100)}:` +
+        `${p.kills}:${p.pvpKills}:${p.deaths}:${p.belt[0].kind}:${p.belt[0].charges}:${p.belt[1].kind}:${p.belt[1].charges}:${p.belt[2].kind}:${p.belt[2].charges}|`;
+    }
+    for (const e of enemies) {
+      sig += `e:${e.id}:${e.name}:${e.kind}:${Math.round((e.hp / Math.max(1, e.maxHp)) * 100)}:` +
+        `${Math.round((e.posture / Math.max(1, e.maxPosture)) * 100)}:${e.action}:${e.attackKind}:` +
+        `${e.isBlocking ? 1 : 0}:${e.telegraph}:${e.alive ? 1 : 0}:${e.team}:${e.combatArt}:${e.isBot ? 1 : 0}|`;
+    }
+
+    if (sig !== lastHudSigRef.current) {
+      lastHudSigRef.current = sig;
+      setWorld(snapshot);
+    }
+  }, []);
+
   const attachRoom = useCallback(
     (room: Room) => {
+      offlineRef.current?.stop();
+      offlineRef.current = null;
       roomRef.current = room;
+      sessionIdRef.current = room.sessionId;
       prevHeavyTelegraphIdsRef.current.clear();
       setChatMessages([]);
       setSessionId(room.sessionId);
@@ -556,41 +619,38 @@ export function useColosseumRoom() {
           pilums,
         };
 
-        // Always update ref immediately at full 30Hz for zero-latency 3D useFrame reading
-        worldRef.current = snapshot;
-
-        let sig =
-          `${snapshot.roomCode}|${snapshot.hostSessionId}|${snapshot.respawnMode}|${snapshot.arenaMap}|${snapshot.skeletonsDefeated}|` +
-          `m:${snapshot.gameMode}:${snapshot.bossTrial}:${snapshot.bossTrialTitle}:${snapshot.ffaWinnerName}:${snapshot.ffaTargetScore}:${snapshot.ffaZoneOwnerId}:${Math.round(snapshot.ffaZoneProgress * 100)}:` +
-          `${snapshot.teamFillBots ? 1 : 0}:${snapshot.teamMatchActive ? 1 : 0}:${snapshot.teamRoundActive ? 1 : 0}:${snapshot.teamRound}/${snapshot.teamMaxRounds}:` +
-          `${snapshot.teamRedScore}-${snapshot.teamBlueScore}:${snapshot.teamRoundWinner}:${snapshot.teamMatchWinner}:${Math.ceil(snapshot.teamIntermissionMs / 1000)}|` +
-          `w:${snapshot.wave}:${snapshot.waveActive ? 1 : 0}:${snapshot.waveTitle}:${snapshot.enemiesRemaining}/${snapshot.totalEnemiesInWave}|` +
-          `g:${snapshot.northGate.open}:${Math.ceil(snapshot.northGate.openProgress * 100)}:${Math.ceil(snapshot.northGate.cooldownMs / 1000)}:${snapshot.northGate.activations}|`;
-
-        for (const pickup of pickups) sig += `pu:${pickup.id}:${pickup.kind}|`;
-        for (const p of players) {
-          sig += `p:${p.id}:${p.name}:${p.slot}:${p.team}:${p.skin}:${p.selectedArt}:${Math.ceil(p.combatArtCooldownMs / 100)}:` +
-            `${p.selectedAbility}:${Math.ceil(p.abilityCooldownMs / 100)}:${Math.ceil(p.flightFuelMs / 100)}:${p.isFlying ? 1 : 0}:${p.moveAnim}:${p.shockedMs > 0 ? 1 : 0}:` +
-            `${p.ffaScore}:${p.infiniteHealth ? 1 : 0}:${p.pingMs}:${Math.round(p.hp)}:${Math.round((p.hp / Math.max(1, p.maxHp)) * 100)}:` +
-            `${Math.round((p.posture / Math.max(1, p.maxPosture)) * 100)}:${p.action}:${p.isBlocking ? 1 : 0}:` +
-            `${p.alive ? 1 : 0}:${p.respawnTimer}:${Math.ceil(p.whirlwindCdMs / 100)}:${p.counterReadyMs > 0 ? 1 : 0}:` +
-            `${Math.ceil(p.furyMs / 100)}:${Math.ceil(p.ironWillMs / 100)}:${Math.ceil(p.swiftFeetMs / 100)}:${Math.ceil(p.tonicMs / 100)}:` +
-            `${p.kills}:${p.pvpKills}:${p.deaths}:${p.belt[0].kind}:${p.belt[0].charges}:${p.belt[1].kind}:${p.belt[1].charges}:${p.belt[2].kind}:${p.belt[2].charges}|`;
-        }
-        for (const e of enemies) {
-          sig += `e:${e.id}:${e.name}:${e.kind}:${Math.round((e.hp / Math.max(1, e.maxHp)) * 100)}:` +
-            `${Math.round((e.posture / Math.max(1, e.maxPosture)) * 100)}:${e.action}:${e.attackKind}:` +
-            `${e.isBlocking ? 1 : 0}:${e.telegraph}:${e.alive ? 1 : 0}:${e.team}:${e.combatArt}:${e.isBot ? 1 : 0}|`;
-        }
-
-        if (sig !== lastHudSigRef.current) {
-          lastHudSigRef.current = sig;
-          setWorld(snapshot);
-        }
+        applyWorldSnapshot(snapshot);
       });
 
-      room.onMessage("combat_event", (ev: CombatEventPayload) => {
-        const isSelfInvolved = ev.attackerId === room.sessionId || ev.targetId === room.sessionId;
+      room.onMessage("combat_event", (ev: CombatEventPayload) => combatEventRef.current(ev));
+      room.onMessage(
+        "experimental_art",
+        (ev: {
+          art: string;
+          attackerId: string;
+          attackerName?: string;
+          x: number;
+          y: number;
+          z: number;
+          yaw: number;
+          preview?: boolean;
+        }) => experimentalArtRef.current(ev)
+      );
+
+      room.onLeave(() => {
+        if (roomRef.current !== room) return;
+        roomRef.current = null;
+        sessionIdRef.current = "";
+        resetRoomState();
+        setConnected(false);
+        setSessionId("");
+      });
+    },
+    [applyWorldSnapshot, resetRoomState]
+  );
+
+  combatEventRef.current = (ev: CombatEventPayload) => {
+    const isSelfInvolved = ev.attackerId === sessionIdRef.current || ev.targetId === sessionIdRef.current;
 
         if (ev.kind === "swing") {
           soundEngine.playSwing(Boolean(ev.heavy), ev.moveKind);
@@ -635,7 +695,7 @@ export function useColosseumRoom() {
           });
           if (slashesRef.current.length > 12) slashesRef.current.shift();
 
-          if (ev.attackerId === room.sessionId) {
+          if (ev.attackerId === sessionIdRef.current) {
             if (ev.moveKind === "counter") flashBanner("RIPOSTE!");
             else if (ev.moveKind === "aerial_slam") shakeRef.current = Math.max(shakeRef.current, 0.25);
           }
@@ -643,7 +703,7 @@ export function useColosseumRoom() {
         }
 
         if (ev.kind === "pickup_collect") {
-          if (ev.attackerId === room.sessionId) {
+          if (ev.attackerId === sessionIdRef.current) {
             soundEngine.playPickup();
           }
           const label = ev.powerUpKind ? POWER_UPS[ev.powerUpKind]?.label ?? ev.powerUpKind : "Item";
@@ -668,7 +728,7 @@ export function useColosseumRoom() {
           });
           if (slashesRef.current.length > 12) slashesRef.current.shift();
           const label = ev.powerUpKind ? POWER_UPS[ev.powerUpKind]?.label ?? ev.powerUpKind : "Power-Up";
-          if (ev.attackerId === room.sessionId) flashBanner(label.toUpperCase());
+          if (ev.attackerId === sessionIdRef.current) flashBanner(label.toUpperCase());
           pushFeed(`${ev.attackerName ?? "Gladiator"} activated ${label}!`, "powerup");
           return;
         }
@@ -724,7 +784,7 @@ export function useColosseumRoom() {
         }
 
         if (ev.kind === "projectile_reflect") {
-          if (ev.attackerId === room.sessionId) {
+          if (ev.attackerId === sessionIdRef.current) {
             flashBanner("SPELL REFLECTED!");
           }
           pushFeed("Projectile deflected back!", "deflect");
@@ -875,13 +935,13 @@ export function useColosseumRoom() {
         }
 
         if (ev.kind === "deflect") {
-          if (ev.targetId === room.sessionId || (ev.attackerId === room.sessionId && !ev.isPvP)) {
+          if (ev.targetId === sessionIdRef.current || (ev.attackerId === sessionIdRef.current && !ev.isPvP)) {
             soundEngine.playDeflect(Boolean(ev.heavy));
           }
           if (isSelfInvolved) {
             shakeRef.current = Math.max(shakeRef.current, ev.heavy ? 0.3 : 0.22);
             triggerHitStop(45);
-            if (ev.targetId === room.sessionId) {
+            if (ev.targetId === sessionIdRef.current) {
               flashBanner("DEFLECT! — COUNTER READY");
             }
           }
@@ -890,14 +950,14 @@ export function useColosseumRoom() {
             "deflect"
           );
         } else if (ev.kind === "block") {
-          if (ev.targetId === room.sessionId || (ev.attackerId === room.sessionId && !ev.isPvP)) {
+          if (ev.targetId === sessionIdRef.current || (ev.attackerId === sessionIdRef.current && !ev.isPvP)) {
             soundEngine.playBlock();
           }
           if (isSelfInvolved) shakeRef.current = Math.max(shakeRef.current, 0.11);
         } else if (ev.kind === "evade") {
           soundEngine.playEvade();
         } else if (ev.kind === "hit") {
-          soundEngine.playHit(Boolean(ev.heavy), ev.targetId === room.sessionId, ev.memeSfx);
+          soundEngine.playHit(Boolean(ev.heavy), ev.targetId === sessionIdRef.current, ev.memeSfx);
           if (isSelfInvolved) {
             shakeRef.current = Math.max(shakeRef.current, ev.heavy ? 0.26 : 0.14);
             if (ev.heavy) triggerHitStop(35);
@@ -907,7 +967,7 @@ export function useColosseumRoom() {
           if (isSelfInvolved) {
             shakeRef.current = Math.max(shakeRef.current, 0.34);
             triggerHitStop(55);
-            flashBanner(ev.targetId === room.sessionId ? "POSTURE BROKEN!" : "STAGGERED — FINISH!");
+            flashBanner(ev.targetId === sessionIdRef.current ? "POSTURE BROKEN!" : "STAGGERED — FINISH!");
           }
           pushFeed(`${ev.targetName ?? "Fighter"}'s posture broke!`, "stagger");
         } else if (ev.kind === "kill") {
@@ -917,20 +977,18 @@ export function useColosseumRoom() {
             ev.isPvP ? "pvp" : "kill"
           );
         }
-      });
+      };
 
-      room.onMessage(
-        "experimental_art",
-        (ev: {
-          art: string;
-          attackerId: string;
-          attackerName?: string;
-          x: number;
-          y: number;
-          z: number;
-          yaw: number;
-          preview?: boolean;
-        }) => {
+      experimentalArtRef.current = (ev: {
+        art: string;
+        attackerId: string;
+        attackerName?: string;
+        x: number;
+        y: number;
+        z: number;
+        yaw: number;
+        preview?: boolean;
+      }) => {
           if (!EXPERIMENTAL_SPECIAL_MOVES) return;
           if (!(ev.art in EXPERIMENTAL_ARTS)) return;
           const artKind = ev.art as ExperimentalArtKind;
@@ -973,25 +1031,13 @@ export function useColosseumRoom() {
           artTimeoutsRef.current.set(ev.attackerId, nextTimer);
 
           soundEngine.playCombatArt(artKind);
-          if (ev.attackerId === room.sessionId) {
+          if (ev.attackerId === sessionIdRef.current) {
             shakeRef.current = Math.max(
               shakeRef.current,
               artKind === "mortal_draw_empowered" ? 0.34 : 0.24
             );
           }
-        }
-      );
-
-      room.onLeave(() => {
-        if (roomRef.current !== room) return;
-        roomRef.current = null;
-        resetRoomState();
-        setConnected(false);
-        setSessionId("");
-      });
-    },
-    [flashBanner, pushFeed, resetRoomState]
-  );
+        };
 
   const createArena = useCallback(
     async (playerName: string) => {
@@ -1038,10 +1084,43 @@ export function useColosseumRoom() {
     [attachRoom]
   );
 
+  const startOffline = useCallback(
+    (playerName: string) => {
+      soundEngine.unlock();
+      const activeRoom = roomRef.current;
+      roomRef.current = null;
+      activeRoom?.leave();
+      offlineRef.current?.stop();
+      resetRoomState();
+
+      sessionIdRef.current = OFFLINE_SESSION_ID;
+      setSessionId(OFFLINE_SESSION_ID);
+      setPingMs(0);
+      setConnected(true);
+      setConnecting(false);
+      setError(null);
+      setChatMessages([]);
+      pushFeed("Offline Arena ready — pull the North Gate lever or switch modes in the menu.", "gate");
+
+      const engine = new OfflineArenaEngine(playerName, {
+        onSnapshot: (snap) => applyWorldSnapshot(snap),
+        onCombatEvent: (ev) => combatEventRef.current(ev),
+        onExperimentalArt: (ev) => experimentalArtRef.current(ev),
+        onChat: (msg) => setChatMessages((previous) => [...previous, msg].slice(-80)),
+      });
+      offlineRef.current = engine;
+      engine.start();
+    },
+    [applyWorldSnapshot, pushFeed, resetRoomState]
+  );
+
   const leaveArena = useCallback(() => {
     soundEngine.stopMeme(0.1);
+    offlineRef.current?.stop();
+    offlineRef.current = null;
     const activeRoom = roomRef.current;
     roomRef.current = null;
+    sessionIdRef.current = "";
     activeRoom?.leave();
     resetRoomState();
     setConnected(false);
@@ -1050,92 +1129,114 @@ export function useColosseumRoom() {
   }, [resetRoomState]);
 
   const sendMove = useCallback((msg: MoveMessage) => {
-    roomRef.current?.send("move", msg);
+    if (offlineRef.current) offlineRef.current.move(msg);
+    else roomRef.current?.send("move", msg);
   }, []);
 
   const sendAttack = useCallback((msg: AttackMessage) => {
-    roomRef.current?.send("attack", msg);
+    if (offlineRef.current) offlineRef.current.attack(msg);
+    else roomRef.current?.send("attack", msg);
   }, []);
 
   const sendSpecial = useCallback((msg: SpecialMessage) => {
-    roomRef.current?.send("special", msg);
+    if (offlineRef.current) offlineRef.current.special(msg);
+    else roomRef.current?.send("special", msg);
   }, []);
 
   const sendUseItem = useCallback((msg: UseItemMessage) => {
-    roomRef.current?.send("use_item", msg);
+    if (offlineRef.current) offlineRef.current.useItem(msg);
+    else roomRef.current?.send("use_item", msg);
   }, []);
 
   const sendBlock = useCallback((msg: BlockMessage) => {
-    roomRef.current?.send("block", msg);
+    if (offlineRef.current) offlineRef.current.block(msg);
+    else roomRef.current?.send("block", msg);
   }, []);
 
   const sendDodge = useCallback((msg: DodgeMessage) => {
-    roomRef.current?.send("dodge", msg);
+    if (offlineRef.current) offlineRef.current.dodge(msg);
+    else roomRef.current?.send("dodge", msg);
   }, []);
 
   const sendInteractGate = useCallback(() => {
-    roomRef.current?.send("interact_gate");
+    if (offlineRef.current) offlineRef.current.interactGate();
+    else roomRef.current?.send("interact_gate");
   }, []);
 
   const sendExperimentalArt = useCallback(
     (art: ExperimentalArtKind, yaw: number, preview: boolean) => {
       if (!EXPERIMENTAL_SPECIAL_MOVES) return;
-      roomRef.current?.send("experimental_art", { art, yaw, preview });
+      if (offlineRef.current) offlineRef.current.experimentalArt(art, yaw, preview);
+      else roomRef.current?.send("experimental_art", { art, yaw, preview });
     },
     []
   );
 
   const sendPlayerLoadout = useCallback((msg: PlayerLoadoutMessage) => {
-    roomRef.current?.send("player_loadout", msg);
+    if (offlineRef.current) offlineRef.current.playerLoadout(msg);
+    else roomRef.current?.send("player_loadout", msg);
   }, []);
 
   const sendRespawnMode = useCallback((msg: RespawnModeMessage) => {
-    roomRef.current?.send("respawn_mode", msg);
+    if (offlineRef.current) offlineRef.current.respawnModeSet(msg);
+    else roomRef.current?.send("respawn_mode", msg);
   }, []);
 
   const sendArenaMap = useCallback((msg: ArenaMapMessage) => {
-    roomRef.current?.send("arena_map", msg);
+    if (offlineRef.current) offlineRef.current.arenaMapSet(msg);
+    else roomRef.current?.send("arena_map", msg);
   }, []);
 
   const sendGameMode = useCallback((mode: GameMode) => {
-    roomRef.current?.send("game_mode", { mode });
+    if (offlineRef.current) offlineRef.current.gameModeSet(mode);
+    else roomRef.current?.send("game_mode", { mode });
   }, []);
 
   const sendJoinTeam = useCallback((team: TeamSide) => {
-    roomRef.current?.send("join_team", { team });
+    if (offlineRef.current) offlineRef.current.joinTeam(team);
+    else roomRef.current?.send("join_team", { team });
   }, []);
 
   const sendTeamFillBots = useCallback((enabled: boolean) => {
-    roomRef.current?.send("team_fill_bots", { enabled });
+    if (offlineRef.current) offlineRef.current.setTeamFillBots(enabled);
+    else roomRef.current?.send("team_fill_bots", { enabled });
   }, []);
 
   const sendTeamStartMatch = useCallback(() => {
-    roomRef.current?.send("team_start_match");
+    if (offlineRef.current) offlineRef.current.startTeamMatch();
+    else roomRef.current?.send("team_start_match");
   }, []);
 
   const sendTeamRematch = useCallback(() => {
-    roomRef.current?.send("team_rematch");
+    if (offlineRef.current) offlineRef.current.rematchTeam();
+    else roomRef.current?.send("team_rematch");
   }, []);
 
   const castSelectedArt = useCallback((msg: CastSelectedArtMessage) => {
-    roomRef.current?.send("cast_selected_art", msg);
+    if (offlineRef.current) offlineRef.current.castSelectedArt(msg);
+    else roomRef.current?.send("cast_selected_art", msg);
   }, []);
 
   const sendCastAbility = useCallback((msg: CastAbilityMessage) => {
-    roomRef.current?.send("cast_ability", msg);
+    if (offlineRef.current) offlineRef.current.castAbility(msg);
+    else roomRef.current?.send("cast_ability", msg);
   }, []);
 
   const sendFfaStartMatch = useCallback(() => {
-    roomRef.current?.send("ffa_start_match");
+    if (offlineRef.current) offlineRef.current.startFfaMatch();
+    else roomRef.current?.send("ffa_start_match");
   }, []);
 
   const sendToggleInfiniteHealth = useCallback((enabled: boolean) => {
-    roomRef.current?.send("toggle_infinite_health", { enabled });
+    if (offlineRef.current) offlineRef.current.toggleInfiniteHealth(enabled);
+    else roomRef.current?.send("toggle_infinite_health", { enabled });
   }, []);
 
   const sendPartyChat = useCallback((text: string) => {
     const cleanText = text.trim().slice(0, 220);
-    if (cleanText) roomRef.current?.send("party_chat", { text: cleanText });
+    if (!cleanText) return;
+    if (offlineRef.current) offlineRef.current.partyChat(cleanText);
+    else roomRef.current?.send("party_chat", { text: cleanText });
   }, []);
 
   useEffect(() => {
@@ -1145,6 +1246,8 @@ export function useColosseumRoom() {
         bannerTimeoutRef.current = null;
       }
       clearExperimentalArtTimers();
+      offlineRef.current?.stop();
+      offlineRef.current = null;
       const activeRoom = roomRef.current;
       roomRef.current = null;
       activeRoom?.leave();
@@ -1171,6 +1274,7 @@ export function useColosseumRoom() {
     shakeRef,
     createArena,
     joinArena,
+    startOffline,
     leaveArena,
     sendMove,
     sendAttack,

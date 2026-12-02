@@ -1,167 +1,107 @@
-<div align="center">
-
 # SekiroSlop
 
-**3D Real-Time Multiplayer Sword-Combat Arena in Your Browser**
+A browser-based 3D real-time multiplayer sword-combat arena built with Three.js, React Three Fiber, and Colyseus, featuring timed deflects, posture breaks, 14 combat arts, 4 arenas, mobile touch controls, and a client-side offline mode.
 
-[![Play Live](https://img.shields.io/badge/Play%20Live-sekiroslop--eight.vercel.app-d97706?style=for-the-badge)](https://sekiroslop-eight.vercel.app/)
-[![Vibe Coded](https://img.shields.io/badge/Vibe%20Coded-with%20AI-ec4899?style=for-the-badge)](https://github.com/BhavyaJyotiSingh/sekiroslop)
-[![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Three.js](https://img.shields.io/badge/Three.js-000000?style=for-the-badge&logo=threedotjs&logoColor=white)](https://threejs.org/)
-[![Colyseus](https://img.shields.io/badge/Colyseus-Multiplayer-6366f1?style=for-the-badge)](https://colyseus.io/)
+Live demo: [https://sekiroslop-eight.vercel.app/](https://sekiroslop-eight.vercel.app/)
 
-<br />
+![SekiroSlop 3D sword combat arena](client/public/assets/sekiroslop-hero.jpg)
 
-<img src="client/public/assets/sekiroslop-hero.jpg" alt="SekiroSlop 3D Sword Combat Arena" width="760" />
+## The problem
 
-<br />
+Real-time 3D melee combat in a web browser has tight responsiveness requirements. Sending every movement and swing through a remote server without client prediction makes controls feel sluggish, while trusting the client blindly breaks multiplayer fairness. On top of that, free-tier WebSocket servers sleep when idle, leaving visitors stuck at a loading screen if the backend is offline or waking up.
 
-Master timed deflects, posture breaks, shinobi slide dodges, aerial flight, and 14 signature combat arts across 4 distinct arenas on **PC, Android, and iPhone**.
+## The solution
 
-[Play Now](https://sekiroslop-eight.vercel.app/) · [Architecture & Codebase Map](CODEBASE.md)
+SekiroSlop splits its codebase into a three-workspace TypeScript monorepo (`shared`, `server`, `client`) so arena geometry, collision bounds, and combat timings stay identical across client prediction and server authority:
 
-> *Note: This project is proudly vibe coded.*
+1. Timed guard and posture mechanics reward parrying incoming strikes within a narrow deflect window, building opponent posture until a stagger opens a riposte.
+2. Four playable modes (`Co-op Waves`, `Boss Rush`, `3v3 Team Battle`, and `Mythic FFA`) run across four 3D arenas (`Sunlit Colosseum`, `Moonlit Sakura`, `Aurora Sanctuary`, and `Sunlit Sakura Garden`).
+3. Play Offline mode runs a local 30Hz arena simulation in the browser with AI enemies and bots whenever the player wants solo practice or when the multiplayer server is unavailable.
+4. Cross-platform input supports desktop pointer-lock mouse-look alongside a mobile landscape 3-finger claw touch HUD with per-button layout customization.
 
-</div>
+## Technical architecture
 
----
+SekiroSlop uses a shared-contract monorepo deployed as a static React/Three.js client on Vercel and a Dockerized Node.js/Colyseus WebSocket server on Railway.
 
-## Features
+```mermaid
+flowchart LR
+    Client["Browser Client (React + Three.js / R3F)"] -->|"WebSocket + REST (Colyseus / Express)"| Server["Authoritative Game Server (Node.js + Colyseus)"]
+    Client -->|"Server offline or solo mode"| Offline["Offline Arena Engine (30Hz Browser Simulation)"]
+    Shared["@sekiroslop/shared (Types, Constants, Arena Colliders)"] --> Client
+    Shared --> Server
+    Shared --> Offline
+```
 
-- **Posture & Deflect Combat**: Time your guard to deflect incoming strikes, build enemy posture, stagger opponents, and punish with high-damage ripostes.
-- **4 Game Modes**:
-  - **Co-op Waves**: Battle escalating waves of enemies (Skeleton Warriors, Rogues, Mages, Wolves, Dread Knights, Aegis Mechs, Dragons, and more) by pulling the North Gate lever.
-  - **Boss Rush**: Consecutive mythic boss trials.
-  - **3v3 Team Battle**: Red vs. Blue team gladiator rounds with optional AI teammates and opponents.
-  - **Mythic FFA**: Free-for-all arena combat with a sacred overdrive ring.
-- **4 Selectable Arenas**:
-  - **Sunlit Colosseum**: Daytime Roman amphitheater with marble columns and horse statues.
-  - **Moonlit Sakura**: Nighttime Ashina shrine courtyard with glowing lanterns and drifting blossoms.
-  - **Aurora Sanctuary**: Twilight crystalline sanctuary with animated aurora curtains and prism obelisks.
-  - **Sunlit Sakura Garden**: Daytime spring Japanese garden surrounded by cherry blossom trees, flower-covered grounds, Torii gates, and falling petals.
-- **Loadout & Progression**:
-  - **6 Playable Skins**: Knight, Shadow Shinobi, Ashina Ronin, Golden Champion, Arcane Battlemage, and Cyber Valkyrie.
-  - **Combat Arts & Ranged Abilities**: 14 selectable Combat Arts (e.g., Ashina Cross, Whirlwind, Dragon Flash) plus Fireball, Arcane Spell, and Stun Gun.
-  - **Belt Power-ups**: Healing Flask, Posture Tonic, Warrior's Fury, Iron Will, and Swift Feet.
-- **Cross-Platform Play (PC, Android & iPhone)**:
-  - Desktop mouse-look with pointer lock, target lock-on, and fully rebindable keys.
-  - Mobile landscape 3-finger claw touch HUD (left analog stick + right-side diamond/square action layout) with per-button drag positioning, sizing, and opacity customization.
+1. `@sekiroslop/shared` holds the single source of truth for combat timings, enemy archetypes, power-ups, wave plans, arena map metadata, and collision clamping (`clampToArena`) used identically on client and server.
+2. `@sekiroslop/server` runs an Express HTTP server (`/` and `/health` with security headers, CORS controls, and per-IP rate limiting) alongside a Colyseus `WebSocketTransport` hosting `ColosseumRoom`.
+3. `@sekiroslop/client` renders the 3D scene in React Three Fiber, runs immediate local movement/dodge prediction, reconciles against authoritative snapshots, and falls back to `OfflineArenaEngine` when playing offline.
 
----
+For a file-by-file map of the monorepo, see [Codebase architecture](CODEBASE.md).
 
-## Tech Stack
+## Multiplayer simulation and client prediction
 
-- **Monorepo**: npm Workspaces (`shared`, `server`, `client`) + TypeScript
-- **Frontend (`client`)**: React 19, Three.js, `@react-three/fiber`, `@react-three/drei`, `@colyseus/sdk`, Vite 8
-- **Backend (`server`)**: Node.js, Colyseus 0.18, `@colyseus/schema`, Express 5, `cors`
-- **Deployment**: Vercel (static client) + Railway (Dockerized Node.js / WebSocket game server)
+```mermaid
+flowchart TD
+    Input["Player input (Keyboard, Mouse, or Touch HUD)"] --> Predict["Immediate client prediction (Movement, Jump, Flight, Dodge)"]
+    Input -->|"Sequenced input message"| ServerTick["Server 30Hz simulation tick (ColosseumRoom)"]
+    ServerTick --> AI["Enemy & 3v3 Bot AI (Steering, Telegraphs, Attacks)"]
+    ServerTick --> Combat["CombatEngine (Hit windows, Timed deflects, Posture breaks)"]
+    Combat --> Sync["Colyseus schema state sync + Combat events"]
+    Sync --> Reconcile["Client reconciliation & VFX / Sound / Hit-stop"]
+    Predict --> Reconcile
+```
 
----
+1. The server steps physics, enemy steering, projectile flight, and active melee hit windows at a fixed 30Hz interval (`SERVER_TICK_MS = 33`), validating numeric inputs (`NaN`/`Infinity` guards, sequence monotonicity, cooldowns, and host permissions) on every incoming message.
+2. When a player moves or dodges, `LocalPlayerController` applies immediate client prediction at display framerate and reconciles against server position updates using input sequence numbers, skipping mid-dodge corrections so dashes stay smooth.
+3. Combat events (`swing`, `deflect`, `block`, `hit`, `stagger`, `kill`, and combat art casts) are broadcast by the server to trigger synchronized slash arcs, sparks, WebAudio sound effects, camera shake, and brief hit-stop.
 
-## Getting Started
+## Technology stack
 
-### Prerequisites
+| Layer | Technologies | Role in the project |
+| --- | --- | --- |
+| Monorepo | npm Workspaces, TypeScript | Shares types, combat specs, and arena math across client and server |
+| 3D & UI Client | React 19, Three.js, React Three Fiber, `@react-three/drei`, Vite 8 | 3D arena rendering, procedural animations, VFX, HUD, and mobile touch controls |
+| Multiplayer & Backend | Node.js, Colyseus 0.18, `@colyseus/schema`, Express 5, `cors` | Authoritative 30Hz rooms, binary delta state sync, room codes, and health endpoints |
+| Audio & Input | WebAudio API, Pointer Lock API, Touch Events | Synthesized blade/deflect audio, desktop mouse-look, and customizable mobile claw HUD |
+| Deployment & Testing | Vercel, Railway (Docker), `tsx` test suites | Static frontend hosting, containerized WebSocket server, and server unit/e2e tests |
 
-- **Node.js** 20+ (22 LTS recommended)
-- **npm** 10+
+## Engineering decisions and trade-offs
 
-### Installation
+1. Sharing arena colliders and combat constants in `@sekiroslop/shared` prevents drift between client prediction and server hit/movement checks, at the cost of rebuilding `shared` before `client` and `server` builds.
+2. Running authoritative hit detection and cooldown enforcement on the Colyseus server prevents client-side stat tampering, while client-side prediction keeps movement responsive over network latency.
+3. Implementing a browser-side `OfflineArenaEngine` against the exact same snapshot and event interface used by `useColosseumRoom` lets players enter solo waves, boss rush, 3v3 bots, or FFA immediately even if the remote WebSocket server is sleeping or unreachable.
+4. Enforcing input validation (finite-number checks on movement/dodge vectors, cooldown-gated combat art previews, control-character stripping in chat/names, and HTTP rate limiting) protects rooms against malformed payloads and spam.
+
+## My contribution
+
+I designed and built SekiroSlop across all three workspaces:
+
+- Shared combat specifications, 4-arena map registry, and deterministic collider math in `@sekiroslop/shared`.
+- Authoritative Colyseus room lifecycle, 30Hz simulation loop, timed deflect/posture-break combat engine, wave/boss-rush progression, 3v3 bot AI, and HTTP/WebSocket input validation in `@sekiroslop/server`.
+- Three.js / React Three Fiber 3D scene composition, procedural combat animations, client-side prediction and reconciliation, WebAudio sound engine, mobile 3-finger claw touch HUD, and the browser-side `OfflineArenaEngine` in `@sekiroslop/client`.
+
+Core rendering, WebSocket transport, and state-serialization primitives come from Three.js, React Three Fiber, Colyseus, and Express.
+
+## Running locally
+
+Prerequisites: Node.js 20+ and npm 10+.
 
 ```bash
 npm install
-```
-
-### Environment Variables (Optional for Local Dev)
-
-Local development works out of the box without creating `.env` files (the client defaults to `ws://localhost:2567` on `localhost`).
-
-If you want custom overrides:
-
-- **Client** (`client/.env.local` from `client/.env.example`):
-  ```env
-  VITE_SERVER_URL=ws://localhost:2567
-  ```
-- **Server** (`server/.env` from `server/.env.example`):
-  ```env
-  PORT=2567
-  HOST=0.0.0.0
-  CORS_ORIGIN=http://localhost:5173
-  ```
-
-### Running Locally
-
-Start both the Colyseus game server and the Vite dev server concurrently:
-
-```bash
 npm run dev
 ```
 
-- Client: `http://localhost:5173`
-- Server WebSocket: `ws://localhost:2567`
-- Server Health Check: `http://localhost:2567/health`
+- Client dev server: `http://localhost:5173`
+- Colyseus WebSocket server: `ws://localhost:2567` (optional when using **Play Offline** in the lobby)
 
-Or run them individually:
-
-```bash
-npm run dev:server
-npm run dev:client
-```
-
-### Building & Testing
-
-Build all workspaces (`shared`, `server`, `client`):
+Build and test commands:
 
 ```bash
 npm run build
-```
-
-Run server unit & gameplay tests:
-
-```bash
 npm run test:server
 ```
 
----
+## Links
 
-## Controls
-
-### Desktop (Default Keybindings — Rebindable in Settings)
-
-| Action | Default Key / Mouse |
-| --- | --- |
-| Move | `W` `A` `S` `D` |
-| Camera Look | Mouse (click canvas to lock pointer) |
-| Jump / Hold to Fly | `Space` |
-| Dodge Slide | `Left Shift` |
-| Light / Hold Heavy Attack | `J` or `Left Click` / `Hold Left Click` |
-| Deflect / Block | `L` or `Right Click` |
-| Punch / Knockback | `Q` |
-| Cast Selected Combat Art | `V` |
-| Cast Ability (Fireball / Spell / Stun Gun) | `R` |
-| Cycle Ability | `C` |
-| Lock / Switch Target | `Tab` or `Middle Click` (mouse flick switches target) |
-| Quick Item Belt Slots 1–3 | `4` `5` `6` |
-| Pull North Gate Lever | `F` |
-| In-Game Menu | `Esc` / `P` / `M` |
-
-### Mobile Touch Controls (Landscape 3-Finger Claw)
-
-- **Left Side**: Analog movement stick + Quick Item (`+ ITEM`) button.
-- **Right Side — Lower Diamond (Thumb)**:
-  - **Top**: Deflect (`DEFLECT`)
-  - **Left**: Attack (`ATK / HOLD`)
-  - **Right**: Dodge Slide (`DODGE`)
-  - **Bottom**: Jump / Hold to Fly (`FLY/JMP`)
-- **Right Side — Upper Square (Index)**:
-  - **Top-Left**: Target Lock (`LOCK`)
-  - **Top-Right**: Selected Combat Art (`ASHINA` / active art)
-  - **Bottom-Left**: Ranged Ability (`FIRE` / active ability)
-  - **Bottom-Right**: Punch (`PUNCH`)
-- **Customize Layout**: Open **Menu → Settings → Customize** to drag, resize (`65%–165%`), and adjust opacity (`35%–100%`) for every individual button.
-
----
-
-## Deployment
-
-- **Client (Vercel)**: Uses root [`vercel.json`](vercel.json) to build `@sekiroslop/shared` + `@sekiroslop/client` (`client/dist`), apply security headers, and route SPA paths to `index.html`. Set `VITE_SERVER_URL` in Vercel to your Railway `wss://` URL.
-- **Server (Railway)**: Uses [`railway.json`](railway.json) and [`server/Dockerfile`](server/Dockerfile) with `/health` healthchecks. Set `CORS_ORIGIN` in Railway to your Vercel frontend URL.
+- Live application: [https://sekiroslop-eight.vercel.app/](https://sekiroslop-eight.vercel.app/)
+- Repository: [https://github.com/Ichiroulol/sekiroslop](https://github.com/Ichiroulol/sekiroslop)

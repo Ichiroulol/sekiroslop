@@ -523,6 +523,7 @@ export class ColosseumRoom extends Room {
   private pilumRuntimes = new Map<string, PilumRuntime>();
   private knockbacks = new Map<string, KnockbackRuntime>();
   private chatSentAt = new Map<string, number>();
+  private artPreviewSentAt = new Map<string, number>();
   private pendingArtPulses: ExperimentalArtPulse[] = [];
   private waveQueue: EnemyKind[] = [];
   private waveMaxConcurrent = 3;
@@ -536,7 +537,8 @@ export class ColosseumRoom extends Room {
   private nextPickupSpawnAt = 0;
 
   async onCreate(options?: { roomCode?: string }): Promise<void> {
-    const code = await allocateUniqueRoomCode(this.presence, options?.roomCode);
+    const requestedCode = typeof options?.roomCode === "string" ? options.roomCode : undefined;
+    const code = await allocateUniqueRoomCode(this.presence, requestedCode);
     this.allocatedRoomCode = code;
     const state = new ColosseumState();
     this.roomId = code;
@@ -605,7 +607,12 @@ export class ColosseumRoom extends Room {
       const player = this.state.players.get(client.sessionId);
       const now = Date.now();
       if (!player || now - (this.chatSentAt.get(client.sessionId) ?? 0) < 650) return;
-      const text = typeof msg?.text === "string" ? msg.text.replace(/\s+/g, " ").trim().slice(0, 220) : "";
+      const rawText = typeof msg?.text === "string" ? msg.text : "";
+      const text = rawText
+        .replace(/[\u0000-\u001F\u007F]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 220);
       if (!text) return;
       this.chatSentAt.set(client.sessionId, now);
       const payload: PartyChatMessage = {
@@ -640,7 +647,12 @@ export class ColosseumRoom extends Room {
     while (usedSlots.has(slot) && slot < this.maxClients) slot++;
 
     const spawn = ARENA.PLAYER_SPAWNS[slot % ARENA.PLAYER_SPAWNS.length];
-    const cleanName = (options?.name ?? `Gladiator ${slot + 1}`).trim().slice(0, 18) || `Gladiator ${slot + 1}`;
+    const rawName = typeof options?.name === "string" ? options.name : "";
+    const cleanName =
+      rawName
+        .replace(/[\u0000-\u001F\u007F]/g, "")
+        .trim()
+        .slice(0, 18) || `Gladiator ${slot + 1}`;
 
     const ps = new PlayerState();
     ps.id = client.sessionId;
@@ -775,6 +787,7 @@ export class ColosseumRoom extends Room {
     this.pendingArtPulses = this.pendingArtPulses.filter((p) => p.attackerId !== client.sessionId);
     this.knockbacks.delete(client.sessionId);
     this.chatSentAt.delete(client.sessionId);
+    this.artPreviewSentAt.delete(client.sessionId);
     this.playerRuntimes.delete(client.sessionId);
     this.state.players.delete(client.sessionId);
     if (this.state.hostSessionId === client.sessionId) {
@@ -1618,8 +1631,9 @@ export class ColosseumRoom extends Room {
     rt.dodgeCooldownUntil = now + Math.round(COMBAT.DODGE_COOLDOWN_MS * swiftMult);
     rt.entity.dodgeInvulnUntil = now + COMBAT.DODGE_IFRAMES_MS;
 
-    const len = Math.hypot(msg.dirX, msg.dirZ);
-    if (len > 0.01) {
+    const hasFiniteDir = Number.isFinite(msg.dirX) && Number.isFinite(msg.dirZ);
+    const len = hasFiniteDir ? Math.hypot(msg.dirX, msg.dirZ) : 0;
+    if (hasFiniteDir && len > 0.01) {
       rt.dodgeDirX = msg.dirX / len;
       rt.dodgeDirZ = msg.dirZ / len;
     } else {
@@ -1834,11 +1848,26 @@ export class ColosseumRoom extends Room {
     if (Number.isFinite(msg.yaw)) {
       rt.entity.yaw = msg.yaw;
     }
-    if (!preview) {
-      rt.entity.isBlocking = false;
-      rt.activeAttack = null;
-      rt.experimentalArtReadyAt[art] = now + EXPERIMENTAL_ART_COOLDOWNS_MS[art];
+    if (preview) {
+      const lastPreview = this.artPreviewSentAt.get(client.sessionId) ?? 0;
+      if (now - lastPreview < 500) return;
+      this.artPreviewSentAt.set(client.sessionId, now);
+      client.send("experimental_art", {
+        art,
+        attackerId: rt.entity.id,
+        attackerName: rt.entity.name,
+        x: rt.entity.x,
+        y: rt.y,
+        z: rt.entity.z,
+        yaw: rt.entity.yaw,
+        preview: true,
+      });
+      return;
     }
+
+    rt.entity.isBlocking = false;
+    rt.activeAttack = null;
+    rt.experimentalArtReadyAt[art] = now + EXPERIMENTAL_ART_COOLDOWNS_MS[art];
 
     this.broadcast("experimental_art", {
       art,
@@ -1848,10 +1877,8 @@ export class ColosseumRoom extends Room {
       y: rt.y,
       z: rt.entity.z,
       yaw: rt.entity.yaw,
-      preview,
+      preview: false,
     });
-
-    if (preview) return;
 
     // Replace any un-fired pulses from this attacker before queuing new slash windows
     this.pendingArtPulses = this.pendingArtPulses.filter((p) => p.attackerId !== rt.entity.id);

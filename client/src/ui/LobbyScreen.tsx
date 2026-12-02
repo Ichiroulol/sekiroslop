@@ -7,11 +7,12 @@ interface LobbyScreenProps {
   error: string | null;
   onCreate: (name: string) => void;
   onJoin: (code: string, name: string) => void;
+  onPlayOffline: (name: string) => void;
 }
 
 type ServerWakeState = "checking" | "online" | "waking";
 
-export function LobbyScreen({ connecting, error, onCreate, onJoin }: LobbyScreenProps) {
+export function LobbyScreen({ connecting, error, onCreate, onJoin, onPlayOffline }: LobbyScreenProps) {
   const [name, setName] = useState("Marcus");
   const [code, setCode] = useState("");
   const [serverState, setServerState] = useState<ServerWakeState>("checking");
@@ -126,6 +127,15 @@ export function LobbyScreen({ connecting, error, onCreate, onJoin }: LobbyScreen
                 Join
               </button>
             </form>
+
+            <button
+              type="button"
+              className="btn-ghost lobby-create-btn"
+              disabled={connecting}
+              onClick={() => onPlayOffline(name)}
+            >
+              Play Offline (Solo &amp; Bots)
+            </button>
 
             {shouldShowIosFullscreenTip() && (
               <p className="lobby-ios-note">

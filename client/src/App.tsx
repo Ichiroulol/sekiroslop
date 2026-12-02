@@ -211,6 +211,10 @@ export function App() {
             requestMobileFullscreenLandscape();
             room.joinArena(roomCode, playerName);
           }}
+          onPlayOffline={(playerName) => {
+            requestMobileFullscreenLandscape();
+            room.startOffline(playerName);
+          }}
         />
       ) : (
         <>

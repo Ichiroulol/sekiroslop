@@ -92,7 +92,10 @@ export async function releaseRoomCode(presence: Presence, roomCode: string): Pro
   localLocks?.delete(clean);
   localLocks?.delete(roomCode);
   try {
-    await presence.srem(PRESENCE_KEY, roomCode);
+    await presence.srem(PRESENCE_KEY, clean);
+    if (clean !== roomCode) {
+      await presence.srem(PRESENCE_KEY, roomCode);
+    }
   } catch {
     // Ignore cleanup errors during shutdown
   }
