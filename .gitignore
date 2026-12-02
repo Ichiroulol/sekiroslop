@@ -20,9 +20,15 @@ yarn-error.log*
 .turbo/
 .vercel/
 .playwright-mcp/
+.superpowers/
+.codex/
+playwright-report/
+test-results/
 coverage/
 tmp/
 temp/
+*.tmp
+*.bak
 
 # IDE & editor files
 .vscode/
