@@ -1469,7 +1469,13 @@ export class OfflineArenaEngine {
               ? "dodge"
               : this.isBlocking
                 ? "block"
-                : this.moveAnim,
+                : this.isFlying && this.y > 0.25
+                  ? "fly"
+                  : this.y > 0.15
+                    ? "jump"
+                    : Math.hypot(this.moveX, this.moveZ) > 0.05
+                      ? "move"
+                      : "idle",
       isBlocking: this.isBlocking,
       alive: this.alive,
       respawnTimer: this.alive ? 0 : Math.max(0, Math.ceil((COMBAT.RESPAWN_DELAY_MS - (now - this.deadAt)) / 1000)),
